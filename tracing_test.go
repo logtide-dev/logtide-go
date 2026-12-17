@@ -75,3 +75,45 @@ func TestFormatTraceparent(t *testing.T) {
 		t.Errorf("unsampled flags = %q, want 00", got2[len(got2)-2:])
 	}
 }
+
+func TestParseTraceparentStrict(t *testing.T) {
+	const tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const sid = "00f067aa0ba902b7"
+	cases := []struct {
+		name    string
+		header  string
+		sampled bool
+		wantErr bool
+	}{
+		{"flags 03 is sampled", "00-" + tid + "-" + sid + "-03", true, false},
+		{"flags 09 is sampled", "00-" + tid + "-" + sid + "-09", true, false},
+		{"flags 02 is not sampled", "00-" + tid + "-" + sid + "-02", false, false},
+		{"flags fe is not sampled", "00-" + tid + "-" + sid + "-fe", false, false},
+		{"all zero trace id", "00-00000000000000000000000000000000-" + sid + "-01", false, true},
+		{"all zero span id", "00-" + tid + "-0000000000000000-01", false, true},
+		{"non hex trace id", "00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-" + sid + "-01", false, true},
+		{"non hex span id", "00-" + tid + "-00f067aa0ba902bg-01", false, true},
+		{"non hex flags", "00-" + tid + "-" + sid + "-0g", false, true},
+		{"uppercase hex", "00-4BF92F3577B34DA6A3CE929D0E0E4736-" + sid + "-01", false, true},
+		{"version ff", "ff-" + tid + "-" + sid + "-01", false, true},
+		{"version 00 with extra field", "00-" + tid + "-" + sid + "-01-extra", false, true},
+		{"surrounding spaces", " 00-" + tid + "-" + sid + "-01 ", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			traceID, spanID, sampled, err := logtide.ParseTraceparent(tc.header)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if traceID != tid || spanID != sid {
+				t.Errorf("ids = %s/%s", traceID, spanID)
+			}
+			if sampled != tc.sampled {
+				t.Errorf("sampled = %v, want %v", sampled, tc.sampled)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package logtide
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"go.opentelemetry.io/otel/trace"
@@ -12,18 +13,39 @@ import (
 //
 //	00-{32 hex}-{16 hex}-{2 hex}
 //
-// Returns the extracted trace ID, span ID, and sampled flag.
-// Returns an error if the header is malformed.
+// Returns the extracted trace ID, span ID, and sampled flag (the low bit of
+// the flags byte). Returns an error if the header is malformed, if an ID is
+// not lowercase hex or is all zeros.
 func ParseTraceparent(header string) (traceID, spanID string, sampled bool, err error) {
-	parts := strings.Split(header, "-")
+	bad := fmt.Errorf("logtide: invalid traceparent %q", header)
+	parts := strings.Split(strings.TrimSpace(header), "-")
 	if len(parts) != 4 || parts[0] != "00" {
-		return "", "", false, fmt.Errorf("logtide: invalid traceparent %q", header)
+		return "", "", false, bad
 	}
 	if len(parts[1]) != 32 || len(parts[2]) != 16 || len(parts[3]) != 2 {
-		return "", "", false, fmt.Errorf("logtide: invalid traceparent %q", header)
+		return "", "", false, bad
 	}
-	return parts[1], parts[2], parts[3] == "01", nil
+	if !isLowerHex(parts[1]) || !isLowerHex(parts[2]) || !isLowerHex(parts[3]) {
+		return "", "", false, bad
+	}
+	if isAllZero(parts[1]) || isAllZero(parts[2]) {
+		return "", "", false, bad
+	}
+	flags, _ := strconv.ParseUint(parts[3], 16, 8)
+	return parts[1], parts[2], flags&1 == 1, nil
 }
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllZero(s string) bool { return strings.Trim(s, "0") == "" }
 
 // FormatTraceparent formats trace and span IDs into a W3C traceparent header.
 func FormatTraceparent(traceID, spanID string, sampled bool) string {
