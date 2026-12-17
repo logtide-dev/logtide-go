@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel/trace"
+
 	logtide "github.com/logtide-dev/logtide-sdk-go"
 )
 
@@ -105,5 +107,30 @@ func TestWrapTransportDoesNotOverrideExisting(t *testing.T) {
 
 	if !strings.Contains(*got, strings.Repeat("a", 32)) {
 		t.Fatalf("existing traceparent overridden: %q", *got)
+	}
+}
+
+func TestWrapTransportUsesSampledFlagOfActiveSpan(t *testing.T) {
+	srv, got := captureHeader(t)
+
+	tid, _ := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	sid, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
+	for flags, want := range map[trace.TraceFlags]string{
+		0:                  "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+		trace.FlagsSampled: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	} {
+		sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: tid, SpanID: sid, TraceFlags: flags})
+		ctx := trace.ContextWithSpanContext(context.Background(), sc)
+
+		client := &http.Client{Transport: logtide.WrapTransport(nil)}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		resp.Body.Close()
+		if *got != want {
+			t.Errorf("flags %v: traceparent = %q, want %q", flags, *got, want)
+		}
 	}
 }
