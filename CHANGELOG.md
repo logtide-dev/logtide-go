@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- `otelexport.ConfigureTracing(TracingOptions)`: one call that builds an OpenTelemetry `TracerProvider` exporting to LogTide (DSN or API URL + key, service, environment, release, sample rate), with the W3C propagator registered globally. `otelexport.NewSampler(rate)` and `otelexport.Rate(v)` are exported alongside
+- trace sampling decided once per trace: roots by trace id threshold, children and inbound `traceparent` follow the parent, sampled roots carry `tracestate: ot=th:<threshold>`
+- `nethttp.Middleware` starts a SERVER span through the global OpenTelemetry tracer when a provider is configured, or reuses an active server span (otelhttp). Named `{METHOD} {route}` from the Go 1.22 mux pattern, parented on a valid inbound `traceparent`, 5xx and panics set status ERROR, panics add an `exception` event
+- `nethttp.TracingTransport(base)`: `http.RoundTripper` that records CLIENT spans and injects `traceparent`/`tracestate` when absent
+- `http.ResponseWriter` wrapper of the middleware implements `Unwrap()`
+- `logtide.Version` constant
+
+### Changed
+
+- `otelexport.Exporter` now sends real OTLP traces to `/v1/otlp/traces` with the `X-API-Key` header (official OTLP/HTTP exporter, links, events, scope and resource included). Before it turned every span into a log entry on `/api/v1/ingest`, so nothing showed in the trace explorer. `New()`, `Setup` and `Exporter()` are unchanged, existing code starts sending traces after the upgrade, and spans no longer appear as log entries
+- exported spans get `service.name`, `service.version` and `deployment.environment` from the client when the provider did not set them
+- `WrapTransport` sends the real sampled flag of the active OpenTelemetry span and its `tracestate`
+- `examples/gin`, `examples/echo` and `examples/otel` create spans and export them with `ConfigureTracing`
+
+### Fixed
+
+- `ParseTraceparent` now reads the sampled flag from the low bit of the flags byte (`03` is sampled), and rejects non hex, uppercase and all-zero ids
+
+### Dependencies
+
+- added `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`
+
 ## [1.0.1] - 2026-06-20
 
 ### Fixed
