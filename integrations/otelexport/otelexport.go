@@ -1,5 +1,7 @@
-// Package otelexport provides a LogTide integration that bridges OpenTelemetry
-// spans into the LogTide pipeline.
+// Package otelexport exports OpenTelemetry spans to LogTide as OTLP traces.
+//
+// For a new setup, ConfigureTracing builds the whole TracerProvider in one
+// call. To keep an existing provider, register the integration's Exporter.
 //
 // Usage:
 //
@@ -21,53 +23,49 @@ package otelexport
 
 import (
 	"context"
-	"fmt"
-	"time"
+	"sync"
 
-	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	logtide "github.com/logtide-dev/logtide-sdk-go"
 )
 
 // Exporter implements sdktrace.SpanExporter.
-// Each completed span is converted to a logtide.LogEntry and sent via the Client.
+//
+// Completed spans are sent as real OTLP traces to {base}/v1/otlp/traces with
+// the X-API-Key header, using the official OTLP/HTTP exporter. Links, events,
+// status, kind and instrumentation scope are preserved, and the resource gets
+// the service name, environment and release of the client. The exporter is
+// created on first use, so it can be handed to a TracerProvider before or
+// after Init.
 type Exporter struct {
-	client *logtide.Client
+	mu      sync.Mutex
+	client  *logtide.Client
+	otlp    sdktrace.SpanExporter
+	lastIn  *resource.Resource
+	lastOut *resource.Resource
 }
 
 // ExportSpans implements sdktrace.SpanExporter.
 func (e *Exporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
-	if e.client == nil {
-		return nil
-	}
-	for _, s := range spans {
-		entry := spanToEntry(s)
-
-		// Inject the span's trace context via a scope.
-		// Use context.Background() as the base so no ambient active span
-		// from the exporter's ctx can override the completed span's IDs:
-		// captureEntry extracts OTel span IDs in step 2 (before the scope
-		// is applied in step 3), so an active span in ctx would win.
-		scope := logtide.NewScope(0)
-		scope.SetTraceContext(entry.TraceID, entry.SpanID)
-		spanCtx := logtide.WithScope(context.Background(), scope)
-
-		if entry.Level == logtide.LevelError {
-			e.client.Error(spanCtx, entry.Message, entry.Metadata)
-		} else {
-			e.client.Info(spanCtx, entry.Message, entry.Metadata)
-		}
-	}
-	return nil
+	return e.exportSpans(ctx, spans)
 }
 
 // Shutdown implements sdktrace.SpanExporter.
 func (e *Exporter) Shutdown(ctx context.Context) error {
-	if e.client != nil {
-		e.client.Flush(ctx)
+	e.mu.Lock()
+	c, inner := e.client, e.otlp
+	e.otlp = nil
+	e.mu.Unlock()
+	var err error
+	if inner != nil {
+		err = inner.Shutdown(ctx)
 	}
-	return nil
+	if c != nil {
+		c.Flush(ctx)
+	}
+	return err
 }
 
 // Integration implements logtide.Integration and holds the Exporter reference.
@@ -87,59 +85,14 @@ func (i *Integration) Name() string { return "OTelSpanExport" }
 
 // Setup implements logtide.Integration. Stores the client reference in the Exporter.
 func (i *Integration) Setup(client *logtide.Client) {
+	i.exporter.mu.Lock()
 	i.exporter.client = client
+	i.exporter.otlp = nil
+	i.exporter.mu.Unlock()
 }
 
 // Exporter returns the sdktrace.SpanExporter backed by this integration's Client.
 // Register it with sdktrace.NewTracerProvider(sdktrace.WithBatcher(integration.Exporter())).
 func (i *Integration) Exporter() *Exporter {
 	return i.exporter
-}
-
-// --- span → LogEntry conversion ---
-
-func spanToEntry(s sdktrace.ReadOnlySpan) *logtide.LogEntry {
-	level := logtide.LevelInfo
-	if s.Status().Code == codes.Error {
-		level = logtide.LevelError
-	}
-
-	sc := s.SpanContext()
-	meta := map[string]any{
-		"span": map[string]any{
-			"name":       s.Name(),
-			"kind":       s.SpanKind().String(),
-			"start_time": s.StartTime().Format(time.RFC3339Nano),
-			"end_time":   s.EndTime().Format(time.RFC3339Nano),
-			"duration_ms": s.EndTime().Sub(s.StartTime()).Milliseconds(),
-			"status":     s.Status().Code.String(),
-		},
-	}
-
-	if attrs := s.Attributes(); len(attrs) > 0 {
-		attrMap := make(map[string]any, len(attrs))
-		for _, a := range attrs {
-			attrMap[string(a.Key)] = a.Value.AsInterface()
-		}
-		meta["attributes"] = attrMap
-	}
-
-	if events := s.Events(); len(events) > 0 {
-		evList := make([]map[string]any, 0, len(events))
-		for _, ev := range events {
-			evList = append(evList, map[string]any{
-				"name": ev.Name,
-				"time": ev.Time.Format(time.RFC3339Nano),
-			})
-		}
-		meta["events"] = evList
-	}
-
-	return &logtide.LogEntry{
-		Level:    level,
-		Message:  fmt.Sprintf("%s [%s]", s.Name(), s.SpanKind()),
-		Metadata: meta,
-		TraceID:  sc.TraceID().String(),
-		SpanID:   sc.SpanID().String(),
-	}
 }
