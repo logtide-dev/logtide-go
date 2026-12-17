@@ -16,6 +16,7 @@ go run main.go
 ## What it Demonstrates
 
 - Echo middleware integration
+- A SERVER span per request named `{METHOD} {route template}`, exported with `otelexport.ConfigureTracing`
 - Automatic request/response logging
 - Error handling and logging
 - Log level determination based on HTTP status codes
