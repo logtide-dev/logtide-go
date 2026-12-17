@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.1.0] - 2026-12-17
 
+### Breaking
+
+- minimum Go version is now 1.26 (`go 1.26.0` in `go.mod`, was 1.23). The patched OpenTelemetry (`otel`, `otel/sdk`, `otel/trace` and the OTLP trace exporter v1.47.0) and `golang.org/x/net` v0.64.0 both require Go 1.26, and no release that fixes the advisories below supports an older Go. Go 1.26 and 1.27 are the versions Go itself still supports
+
+### Security
+
+- dependencies upgraded to fix advisories that reach SDK users: `go.opentelemetry.io/otel` 1.38.0 to 1.47.0 (GO-2026-5506, GO-2026-6974), `otel/sdk` and `otel/trace` (GO-2026-4394, GO-2026-6505, GO-2026-6974), `otlptracehttp` (GO-2026-4985, GO-2026-6505), `golang.org/x/net` 0.43.0 to 0.64.0 (GO-2026-6603, 6611, 6612, 6617, 7052) and `google.golang.org/grpc` 1.75.0 to 1.83.2 (GO-2026-6061, GO-2026-6348). `govulncheck ./...` reports no vulnerabilities after the upgrade
+
 ### Added
 
 - `otelexport.ConfigureTracing(TracingOptions)`: one call that builds an OpenTelemetry `TracerProvider` exporting to LogTide (DSN or API URL + key, service, environment, release, sample rate), with the W3C propagator registered globally. `otelexport.NewSampler(rate)` and `otelexport.Rate(v)` are exported alongside

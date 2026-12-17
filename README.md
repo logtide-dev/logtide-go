@@ -31,7 +31,7 @@
 
 ## Requirements
 
-- Go 1.23 or later
+- Go 1.26 or later
 - A LogTide account and DSN
 
 ## Installation
