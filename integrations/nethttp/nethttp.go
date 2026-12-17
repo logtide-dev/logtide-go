@@ -15,7 +15,11 @@ import (
 // For each request it:
 //  1. Clones the Hub from ctx (or the global Hub if absent).
 //  2. Pushes a new Scope and configures it with HTTP request metadata.
-//  3. Parses the incoming traceparent header and stores it on the Scope.
+//  3. Starts a SERVER span through the global OpenTelemetry tracer when a
+//     tracer provider is configured (or reuses an active server span such as
+//     otelhttp's). The span is named "{METHOD} {route}" from the Go 1.22 mux
+//     pattern, parented on a valid inbound traceparent, marked ERROR on 5xx or
+//     a panic. Without a provider the traceparent is only stored on the Scope.
 //  4. Injects the Hub into the request context.
 //  5. After the handler returns, adds a response breadcrumb.
 //
@@ -25,6 +29,7 @@ import (
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hub := hubFromRequest(r)
+		spanCtx, ss := startServerSpan(r)
 		hub.ConfigureScope(func(s *logtide.Scope) {
 			s.SetTag("http.method", r.Method)
 			s.SetTag("http.url", r.URL.String())
@@ -33,8 +38,12 @@ func Middleware(next http.Handler) http.Handler {
 				s.SetTag("http.client_ip", ip)
 			}
 
-			// Parse and store W3C traceparent if present.
-			if tp := r.Header.Get("Traceparent"); tp != "" {
+			if ss != nil {
+				// Logs written outside the request context still correlate.
+				sc := ss.span.SpanContext()
+				s.SetTraceContext(sc.TraceID().String(), sc.SpanID().String())
+			} else if tp := r.Header.Get("Traceparent"); tp != "" {
+				// No tracer provider: parse and store W3C traceparent if present.
 				traceID, spanID, _, err := logtide.ParseTraceparent(tp)
 				if err == nil {
 					s.SetTraceContext(traceID, spanID)
@@ -54,9 +63,26 @@ func Middleware(next http.Handler) http.Handler {
 			},
 		}, nil)
 
-		ctx := logtide.SetHubOnContext(r.Context(), hub)
+		ctx := logtide.SetHubOnContext(spanCtx, hub)
 		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rw, r.WithContext(ctx))
+		req := r.WithContext(ctx)
+		if ss != nil {
+			defer func() {
+				// Every started span ends, also when the handler panics.
+				if rec := recover(); rec != nil {
+					if rec != http.ErrAbortHandler {
+						ss.fail(req, rec)
+					} else {
+						ss.finish(req, rw.status, "")
+					}
+					panic(rec)
+				}
+			}()
+		}
+		next.ServeHTTP(rw, req)
+		if ss != nil {
+			ss.finish(req, rw.status, "")
+		}
 
 		hub.AddBreadcrumb(&logtide.Breadcrumb{
 			Type:     "http",
@@ -130,6 +156,9 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap returns the underlying ResponseWriter, for http.ResponseController.
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
 
 // Flush implements http.Flusher so that streaming handlers (SSE, etc.) work
 // correctly through the middleware wrapper.
