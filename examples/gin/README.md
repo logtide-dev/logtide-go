@@ -16,6 +16,7 @@ go run main.go
 ## What it Demonstrates
 
 - Gin middleware integration
+- A SERVER span per request named `{METHOD} {route template}`, exported with `otelexport.ConfigureTracing`
 - Automatic request/response logging
 - Log level determination based on HTTP status codes
 - Logging within route handlers

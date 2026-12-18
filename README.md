@@ -31,7 +31,7 @@
 
 ## Requirements
 
-- Go 1.23 or later
+- Go 1.26 or later
 - A LogTide account and DSN
 
 ## Installation
@@ -177,18 +177,74 @@ logtide.Info(ctx, "processing order", nil) // includes request_id tag + breadcru
 ```go
 import lnethttp "github.com/logtide-dev/logtide-sdk-go/integrations/nethttp"
 
-http.Handle("/", lnethttp.Middleware(myHandler))
+mux := http.NewServeMux()
+mux.HandleFunc("GET /users/{id}", getUser)
+http.ListenAndServe(":8080", lnethttp.Middleware(mux))
 ```
 
 The middleware automatically:
 - clones the Hub for each request (scope isolation)
 - sets `http.method`, `http.url`, `http.host`, `http.client_ip` tags
-- parses the `Traceparent` header and stores trace/span IDs on the scope
 - adds request and response breadcrumbs
+- when an OpenTelemetry tracer provider is configured (see below), starts a
+  SERVER span through the global tracer, or reuses an active server span such
+  as otelhttp's. The span is named `{METHOD} {route}` using the Go 1.22 mux
+  pattern (`GET /users/{id}`), and just `{METHOD}` when no pattern matched. It
+  is the child of a valid inbound `traceparent` (and `tracestate`), HTTP 5xx and
+  panics mark it as an error, and a panic adds an `exception` event
+- without a provider it only parses the `Traceparent` header onto the scope, as before
+
+Wrap the mux itself (the pattern is read from the request the mux receives).
+The wrapped `ResponseWriter` implements `http.Flusher` and `Unwrap()`, so
+`http.ResponseController` works.
+
+For outgoing calls use `TracingTransport`. It records a CLIENT span per request
+and injects `traceparent`/`tracestate` unless the request already has a
+`traceparent`:
+
+```go
+client := &http.Client{Transport: lnethttp.TracingTransport(nil)}
+req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+resp, err := client.Do(req)
+```
+
+`logtide.WrapTransport` still only injects the header, and now uses the real sampled flag.
 
 ---
 
 ## OpenTelemetry
+
+OpenTelemetry is the span API of this SDK: create spans with any OTel tracer
+and they reach the LogTide trace explorer.
+
+### One-call setup
+
+```go
+import "github.com/logtide-dev/logtide-sdk-go/integrations/otelexport"
+
+tp, err := otelexport.ConfigureTracing(otelexport.TracingOptions{
+    DSN:         "https://lp_abc@api.logtide.dev", // or APIURL + APIKey
+    Service:     "checkout",
+    Environment: "production",
+    Release:     "1.4.0",
+    SampleRate:  otelexport.Rate(0.2), // omit to keep every trace
+})
+if err != nil { log.Fatal(err) }
+defer tp.Shutdown(context.Background())
+```
+
+It builds a `TracerProvider` that batches spans to `{base}/v1/otlp/traces`
+with the `X-API-Key` header, sets `service.name`, `service.version` and
+`deployment.environment` on the resource, and registers the provider and a W3C
+trace context propagator globally (`SkipGlobal: true` to opt out). Fields left
+empty are taken from the client created by `logtide.Init`.
+
+Sampling is decided once per trace. Requests with an inbound `traceparent`
+follow its sampled flag (flag `00`: no spans exported, logs still flow). For a
+new root trace with `0 < rate < 1` the trace is kept when the last 14 hex digits
+of the trace id are `>= ceil((1 - rate) * 2^56)`, and the spans carry
+`tracestate: ot=th:<threshold>` so LogTide can scale counts.
+`otelexport.NewSampler(rate)` returns this sampler for your own provider.
 
 ### Automatic trace context extraction
 
@@ -204,11 +260,9 @@ client.Info(ctx, "order processed", map[string]any{"order_id": 99})
 
 ### Span exporter
 
-Export completed spans to LogTide:
+To keep a provider you already build yourself, register the integration's exporter:
 
 ```go
-import "github.com/logtide-dev/logtide-sdk-go/integrations/otelexport"
-
 integration := otelexport.New()
 
 flush := logtide.Init(logtide.ClientOptions{
@@ -224,6 +278,10 @@ tp := sdktrace.NewTracerProvider(
     sdktrace.WithBatcher(integration.Exporter()),
 )
 ```
+
+Spans are exported as OTLP traces (kind, parent, links, events, status, scope)
+using the DSN and service of the client. The client's service, environment and
+release fill the resource when the provider did not set them.
 
 ### Metric exporter
 

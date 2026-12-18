@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-17
+
+### Breaking
+
+- minimum Go version is now 1.26 (`go 1.26.0` in `go.mod`, was 1.23). The patched OpenTelemetry (`otel`, `otel/sdk`, `otel/trace` and the OTLP trace exporter v1.47.0) and `golang.org/x/net` v0.64.0 both require Go 1.26, and no release that fixes the advisories below supports an older Go. Go 1.26 and 1.27 are the versions Go itself still supports
+
+### Security
+
+- dependencies upgraded to fix advisories that reach SDK users: `go.opentelemetry.io/otel` 1.38.0 to 1.47.0 (GO-2026-5506, GO-2026-6974), `otel/sdk` and `otel/trace` (GO-2026-4394, GO-2026-6505, GO-2026-6974), `otlptracehttp` (GO-2026-4985, GO-2026-6505), `golang.org/x/net` 0.43.0 to 0.64.0 (GO-2026-6603, 6611, 6612, 6617, 7052) and `google.golang.org/grpc` 1.75.0 to 1.83.2 (GO-2026-6061, GO-2026-6348). `govulncheck ./...` reports no vulnerabilities after the upgrade
+
+### Added
+
+- `otelexport.ConfigureTracing(TracingOptions)`: one call that builds an OpenTelemetry `TracerProvider` exporting to LogTide (DSN or API URL + key, service, environment, release, sample rate), with the W3C propagator registered globally. `otelexport.NewSampler(rate)` and `otelexport.Rate(v)` are exported alongside
+- trace sampling decided once per trace: roots by trace id threshold, children and inbound `traceparent` follow the parent, sampled roots carry `tracestate: ot=th:<threshold>`
+- `nethttp.Middleware` starts a SERVER span through the global OpenTelemetry tracer when a provider is configured, or reuses an active server span (otelhttp). Named `{METHOD} {route}` from the Go 1.22 mux pattern, parented on a valid inbound `traceparent`, 5xx and panics set status ERROR, panics add an `exception` event
+- `nethttp.TracingTransport(base)`: `http.RoundTripper` that records CLIENT spans and injects `traceparent`/`tracestate` when absent
+- `http.ResponseWriter` wrapper of the middleware implements `Unwrap()`
+- `logtide.Version` constant
+
+### Changed
+
+- `otelexport.Exporter` now sends real OTLP traces to `/v1/otlp/traces` with the `X-API-Key` header (official OTLP/HTTP exporter, links, events, scope and resource included). Before it turned every span into a log entry on `/api/v1/ingest`, so nothing showed in the trace explorer. `New()`, `Setup` and `Exporter()` are unchanged, existing code starts sending traces after the upgrade, and spans no longer appear as log entries
+- exported spans get `service.name`, `service.version` and `deployment.environment` from the client when the provider did not set them
+- `WrapTransport` sends the real sampled flag of the active OpenTelemetry span and its `tracestate`
+- `examples/gin`, `examples/echo` and `examples/otel` create spans and export them with `ConfigureTracing`
+
+### Fixed
+
+- `ParseTraceparent` now reads the sampled flag from the low bit of the flags byte (`03` is sampled), and rejects non hex, uppercase and all-zero ids
+
+### Dependencies
+
+- added `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`
+
 ## [1.0.1] - 2026-06-20
 
 ### Fixed

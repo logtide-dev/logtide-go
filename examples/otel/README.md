@@ -15,7 +15,7 @@ go run main.go
 
 ## What it Demonstrates
 
-- OpenTelemetry tracer setup
+- One-call tracing setup with `otelexport.ConfigureTracing` (spans go to LogTide as OTLP traces)
 - Automatic trace ID and span ID extraction
 - Nested spans and trace propagation
 - Distributed tracing with LogTide logs
@@ -46,8 +46,8 @@ This allows you to:
 ## Expected Output
 
 The example will:
-1. Print trace exports to stdout (from OpenTelemetry)
+1. Export the spans to LogTide
 2. Send logs to LogTide with trace IDs included
 3. Demonstrate nested operations with parent-child relationships
 
-Check your LogTide dashboard to see logs grouped by trace ID!
+Open the trace explorer in LogTide to see the spans, and the logs attached to each one.

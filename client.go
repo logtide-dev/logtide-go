@@ -10,7 +10,11 @@ import (
 )
 
 // sdkVersion is embedded in the User-Agent header and SDK metadata.
-const sdkVersion = "1.0.1"
+const sdkVersion = "1.1.0"
+
+// Version is the SDK version, reported as the instrumentation scope version of
+// the spans the SDK creates.
+const Version = sdkVersion
 
 // Client sends log entries to the LogTide ingest endpoint.
 // Use NewClient for the explicit-lifecycle pattern, or Init + package-level

@@ -3,41 +3,48 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"time"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
 	logtide "github.com/logtide-dev/logtide-sdk-go"
+	"github.com/logtide-dev/logtide-sdk-go/integrations/otelexport"
 )
 
-func main() {
-	// Set up OpenTelemetry tracer.
-	exporter, err := stdouttrace.New(stdouttrace.WithPrettyPrint())
-	if err != nil {
-		log.Fatalf("Failed to create trace exporter: %v", err)
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
+	return def
+}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
-	)
+func main() {
+	// Initialize LogTide.
+	flush := logtide.Init(logtide.ClientOptions{
+		DSN:     envOr("LOGTIDE_DSN", "https://lp_your_api_key_here@api.logtide.dev"),
+		Service: "otel-example",
+	})
+	defer flush()
+
+	// One call: OpenTelemetry provider that exports spans to LogTide as OTLP
+	// traces (/v1/otlp/traces), using the DSN and service of the client above.
+	// It registers the global provider and the W3C propagator.
+	tp, err := otelexport.ConfigureTracing(otelexport.TracingOptions{
+		Environment: "development",
+		Release:     "0.1.0",
+	})
+	if err != nil {
+		log.Fatalf("Failed to configure tracing: %v", err)
+	}
 	defer func() {
 		if err := tp.Shutdown(context.Background()); err != nil {
 			log.Printf("Error shutting down tracer provider: %v", err)
 		}
 	}()
 
-	otel.SetTracerProvider(tp)
-	tracer := tp.Tracer("logtide-example")
-
-	// Initialize LogTide.
-	flush := logtide.Init(logtide.ClientOptions{
-		DSN:     "https://lp_your_api_key_here@api.logtide.dev",
-		Service: "otel-example",
-	})
-	defer flush()
+	tracer := otel.Tracer("otel-example")
 
 	// Create client reference for helpers below.
 	client := logtide.CurrentHub().Client()
@@ -59,7 +66,7 @@ func main() {
 	client.Info(ctx, "Main operation completed", nil)
 
 	log.Println("OpenTelemetry example completed!")
-	log.Println("Check the console output to see trace IDs included in logs")
+	log.Println("Open the trace explorer in LogTide to see the spans and their logs")
 }
 
 // processOrder simulates order processing with a child span.

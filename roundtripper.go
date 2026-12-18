@@ -1,6 +1,10 @@
 package logtide
 
-import "net/http"
+import (
+	"net/http"
+
+	"go.opentelemetry.io/otel/trace"
+)
 
 // traceparentTransport injects the W3C traceparent header on outbound
 // requests (spec 005 §2, conformance C25).
@@ -34,6 +38,10 @@ func (t *traceparentTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 	ctx := req.Context()
 	traceID, spanID := traceContextFromContext(ctx) // active OTel span
+	sampled, traceState := true, ""
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		sampled, traceState = sc.IsSampled(), sc.TraceState().String()
+	}
 	if traceID == "" {
 		if scope := scopeFromContextOrHub(ctx); scope != nil {
 			traceID, spanID = scope.TraceContext()
@@ -49,6 +57,9 @@ func (t *traceparentTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 	// Per http.RoundTripper contract the request must not be mutated.
 	clone := req.Clone(ctx)
-	clone.Header.Set("traceparent", FormatTraceparent(traceID, spanID, true))
+	clone.Header.Set("traceparent", FormatTraceparent(traceID, spanID, sampled))
+	if traceState != "" && clone.Header.Get("tracestate") == "" {
+		clone.Header.Set("tracestate", traceState)
+	}
 	return t.base.RoundTrip(clone)
 }
