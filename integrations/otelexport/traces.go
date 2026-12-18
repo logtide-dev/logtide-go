@@ -107,7 +107,8 @@ func (w *scopedSpan) InstrumentationScope() instrumentation.Scope {
 	return fillScope(w.ReadOnlySpan.InstrumentationScope())
 }
 
-func (w *scopedSpan) InstrumentationLibrary() instrumentation.Library {
+// InstrumentationLibrary is part of sdktrace.ReadOnlySpan.
+func (w *scopedSpan) InstrumentationLibrary() instrumentation.Library { //nolint:staticcheck // required by the interface
 	return w.InstrumentationScope()
 }
 
@@ -138,7 +139,8 @@ func (w *wrappedSpan) InstrumentationScope() instrumentation.Scope {
 	return fillScope(w.ReadOnlySpan.InstrumentationScope())
 }
 
-func (w *wrappedSpan) InstrumentationLibrary() instrumentation.Library {
+// InstrumentationLibrary is part of sdktrace.ReadOnlySpan.
+func (w *wrappedSpan) InstrumentationLibrary() instrumentation.Library { //nolint:staticcheck // required by the interface
 	return w.InstrumentationScope()
 }
 

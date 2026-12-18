@@ -116,14 +116,6 @@ func hex(b []byte) string {
 	return string(out)
 }
 
-func strAttrs(span *tracepb.Span) map[string]string {
-	m := map[string]string{}
-	for _, kv := range span.Attributes {
-		m[kv.Key] = kv.Value.GetStringValue()
-	}
-	return m
-}
-
 func newClient(t *testing.T, dsn string, integ *otelexport.Integration) *logtide.Client {
 	t.Helper()
 	c, err := logtide.NewClient(logtide.ClientOptions{

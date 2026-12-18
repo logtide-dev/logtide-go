@@ -43,7 +43,7 @@ func tryExtractPkgErrorsStack(err error) []uintptr {
 	rv := reflect.ValueOf(err)
 	// Guard against a non-nil interface holding a nil concrete pointer:
 	// calling a method on a nil receiver would panic inside StackTrace().
-	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return nil
 	}
 	m := rv.MethodByName("StackTrace")
