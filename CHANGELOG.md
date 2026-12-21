@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `nethttp.Middleware` without a tracer provider keeps the sampled flag of an inbound `traceparent`, so AI calls under an unsampled trace are not recorded
+- `WrapTransport` sends flag `00` when the trace context comes only from a scope marked unsampled
 
 ## [1.1.0] - 2026-12-17
 

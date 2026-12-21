@@ -134,3 +134,45 @@ func TestWrapTransportUsesSampledFlagOfActiveSpan(t *testing.T) {
 		}
 	}
 }
+
+// A scope marked unsampled says so downstream; an active span still wins.
+func TestWrapTransportScopeSampledFlag(t *testing.T) {
+	const traceID, spanID = "0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331"
+	var got string
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Header.Get("Traceparent")
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})
+	send := func(ctx context.Context) string {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://downstream.invalid", nil)
+		res, err := logtide.WrapTransport(base).RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		return got
+	}
+
+	scope := logtide.NewScope(1)
+	scope.SetTraceContextSampled(traceID, spanID, false)
+	ctx := logtide.WithScope(context.Background(), scope)
+	if h := send(ctx); h != "00-"+traceID+"-"+spanID+"-00" {
+		t.Errorf("unsampled scope: %s", h)
+	}
+	scope.SetTraceContext(traceID, spanID)
+	if h := send(ctx); h != "00-"+traceID+"-"+spanID+"-01" {
+		t.Errorf("sampled scope: %s", h)
+	}
+
+	scope.SetTraceContextSampled(traceID, spanID, false)
+	active := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled,
+	})
+	if h := send(trace.ContextWithSpanContext(ctx, active)); h != "00-"+active.TraceID().String()+"-"+active.SpanID().String()+"-01" {
+		t.Errorf("active span: %s", h)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

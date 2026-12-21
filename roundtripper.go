@@ -45,6 +45,7 @@ func (t *traceparentTransport) RoundTrip(req *http.Request) (*http.Response, err
 	if traceID == "" {
 		if scope := scopeFromContextOrHub(ctx); scope != nil {
 			traceID, spanID = scope.TraceContext()
+			sampled = scope.TraceSampled()
 		}
 	}
 	if traceID == "" {
