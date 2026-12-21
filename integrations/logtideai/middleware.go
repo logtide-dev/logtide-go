@@ -387,7 +387,7 @@ func (x *exchange) finishLocked(err error) {
 		return
 	}
 	x.close()
-	guard(x.collect)
+	guard(func() { x.collect(err != nil) })
 	// a stream the caller gave up on is abandoned, not failed
 	if err != nil && (!x.streaming || !errors.Is(err, context.Canceled)) {
 		x.call.RecordError(err)
@@ -396,8 +396,10 @@ func (x *exchange) finishLocked(err error) {
 	x.call.End()
 }
 
-// collect records the response. It needs x.mu.
-func (x *exchange) collect() {
+// collect records the response. It needs x.mu. A plain answer whose reading
+// failed is left out: the client may ask again, and only the attempt that
+// succeeds carries tokens. A stream keeps what was received.
+func (x *exchange) collect(broken bool) {
 	switch {
 	case x.failure:
 		message := ""
@@ -407,7 +409,7 @@ func (x *exchange) collect() {
 		x.call.do(func() { x.call.fail(apiErrorType, message) })
 	case x.collector != nil:
 		x.apply(x.collector.result())
-	case len(x.body) > 0:
+	case !broken && len(x.body) > 0:
 		if x.overflow {
 			x.apply(outline(x.body, x.tail))
 		} else if v, ok := decodeJSON(x.body); ok {

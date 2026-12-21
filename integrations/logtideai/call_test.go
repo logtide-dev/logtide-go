@@ -145,10 +145,15 @@ func TestContentFilesAndURLsAtAnyDepth(t *testing.T) {
 			{Type: "tool_call_response", ID: "c1", Response: map[string]any{
 				"nested": []any{
 					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
-					map[string]any{"url": "https://host.example/LEAK1", "note": "see https://host.example/LEAK2?sig=x now"},
+					map[string]any{"type": "resource_link", "uri": "https://host.example/LEAK1", "note": "see https://host.example/TEXT1?sig=x now"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://host.example/LEAK2"}},
+					map[string]any{"type": "resource", "resource": map[string]any{"uri": "https://host.example/LEAK4", "mimeType": "audio/ogg", "blob": "T2dnUw=="}},
+					map[string]any{"url": "https://host.example/TEXT2"},
+					"open https://host.example/TEXT3",
+					map[string]any{"type": "text", "text": `{"file_url":"https://host.example/TEXT5"}`},
 					"data:application/pdf;base64,JVBERi0xLjQ=",
 					blob,
-					`{"file_url":"https://host.example/LEAK3","keep":"yes"}`,
+					`{"file_url":"https://host.example/LEAK3","keep":"yes","page":"https://host.example/TEXT4"}`,
 				},
 			}},
 			{Type: "blob", Modality: "image", Content: "iVBORw0KGgo="},
@@ -156,12 +161,12 @@ func TestContentFilesAndURLsAtAnyDepth(t *testing.T) {
 	})
 	call.End()
 	got := attrs(one(t, rec))["gen_ai.input.messages"].(string)
-	for _, leak := range []string{"LEAK", "iVBOR", "JVBER", "QUJDQUJD", "https://"} {
+	for _, leak := range []string{"LEAK", "iVBOR", "JVBER", "QUJDQUJD"} {
 		if strings.Contains(got, leak) {
 			t.Errorf("%q still present in %s", leak, got)
 		}
 	}
-	for _, keep := range []string{"image/png", "application/pdf", "keep", "yes", "see ", " now", `"size":8`} {
+	for _, keep := range []string{"image/png", "application/pdf", "audio/ogg", "keep", "yes", "see https://host.example/TEXT1?sig=x now", "TEXT2", "TEXT3", "TEXT4", "TEXT5", `"size":8`} {
 		if !strings.Contains(got, keep) {
 			t.Errorf("%q missing from %s", keep, got)
 		}
@@ -252,4 +257,29 @@ func TestManualNeverPanics(t *testing.T) {
 	none.RecordError(nil)
 	none.End()
 	_ = attribute.String
+}
+
+// A link written in ordinary text is part of the conversation.
+func TestURLsInTextStay(t *testing.T) {
+	tp, rec := recorder()
+	const text = `read https://host.example/doc?a=1 and {"file_url":"https://host.example/x"}`
+	_, call := logtideai.StartCall(context.Background(), logtideai.CallInfo{
+		Model: "m", TracerProvider: tp, CaptureContent: true,
+		InputMessages:      []logtideai.Message{{Role: "user", Parts: []logtideai.Part{{Type: "text", Content: text}}}},
+		SystemInstructions: []logtideai.Part{{Type: "text", Content: text}},
+	})
+	call.RecordResponse(logtideai.Response{OutputMessages: []logtideai.Message{{Role: "assistant", Parts: []logtideai.Part{{Type: "text", Content: text}}}}})
+	call.RecordError(errors.New(text))
+	call.End()
+	s := one(t, rec)
+	for _, key := range []string{"gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions"} {
+		var v []any
+		raw, _ := attrs(s)[key].(string)
+		if err := json.Unmarshal([]byte(raw), &v); err != nil || !strings.Contains(raw, "https://host.example/doc?a=1") || !strings.Contains(raw, "https://host.example/x") {
+			t.Errorf("%s: %s", key, raw)
+		}
+	}
+	if s.Status().Description != text {
+		t.Errorf("message changed: %q", s.Status().Description)
+	}
 }

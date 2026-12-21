@@ -39,7 +39,7 @@ var chatEndpoint = endpoint{
 				InputTokens:              count(usage, "prompt_tokens"),
 				OutputTokens:             count(usage, "completion_tokens"),
 				CacheReadInputTokens:     count(details, "cached_tokens"),
-				CacheCreationInputTokens: count(details, "cache_write_tokens"),
+				CacheWriteInputTokens:    count(details, "cache_write_tokens"),
 			})
 		}
 		r := Response{Model: str(data, "model"), ID: str(data, "id")}
@@ -80,7 +80,7 @@ var responsesEndpoint = endpoint{
 				InputTokens:              count(usage, "input_tokens"),
 				OutputTokens:             count(usage, "output_tokens"),
 				CacheReadInputTokens:     count(details, "cached_tokens"),
-				CacheCreationInputTokens: count(details, "cache_write_tokens"),
+				CacheWriteInputTokens:    count(details, "cache_write_tokens"),
 			})
 		}
 		// the API has no finish reason: an incomplete answer says why, a

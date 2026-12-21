@@ -18,6 +18,7 @@ import (
 	openai1 "github.com/openai/openai-go"
 	option1 "github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/v3"
+	ooption "github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 	"go.opentelemetry.io/otel"
@@ -179,7 +180,7 @@ func TestContentOn(t *testing.T) {
 		params := openai.ChatCompletionNewParams{Model: "gpt-4o", Messages: []openai.ChatCompletionMessageParamUnion{
 			openai.SystemMessage("be brief"),
 			openai.UserMessage([]openai.ChatCompletionContentPartUnionParam{
-				openai.TextContentPart("look"),
+				openai.TextContentPart("look at https://host.example/TEXT"),
 				openai.ImageContentPart(openai.ChatCompletionContentPartImageImageURLParam{URL: "data:image/png;base64,iVBORw0KGgo="}),
 				openai.ImageContentPart(openai.ChatCompletionContentPartImageImageURLParam{URL: "https://host.example/LEAK"}),
 			}),
@@ -190,7 +191,7 @@ func TestContentOn(t *testing.T) {
 		}
 		a := attrs(one(t, rec))
 		in := decode(t, a["gen_ai.input.messages"])
-		has(t, in, `"be brief"`, `"look"`, `"mime_type":"image/png"`, `"size":8`, `"type":"uri"`, `tool_call_response`, `total`, `image/jpeg`)
+		has(t, in, `"be brief"`, `look at https://host.example/TEXT`, `"mime_type":"image/png"`, `"size":8`, `"type":"uri"`, `tool_call_response`, `total`, `image/jpeg`)
 		hasNot(t, in, "LEAK", "iVBOR", "/9j/")
 		has(t, decode(t, a["gen_ai.output.messages"]), `"ANSWER"`, `"name":"get_order"`, `"arguments":{"id":"ARG"}`, `"finish_reason":"tool_calls"`)
 	})
@@ -201,7 +202,11 @@ func TestContentOn(t *testing.T) {
 			Model: shared.ResponsesModel("gpt-4o"), Instructions: openai.String("be brief"),
 			Input: responses.ResponseNewParamsInputUnion{OfInputItemList: responses.ResponseInputParam{
 				responses.ResponseInputItemParamOfMessage("question", responses.EasyInputMessageRoleUser),
-				responses.ResponseInputItemParamOfFunctionCallOutput("see https://host.example/LEAK"),
+				responses.ResponseInputItemParamOfFunctionCallOutput("see https://host.example/TEXT"),
+				responses.ResponseInputItemParamOfFunctionCallOutput(responses.ResponseFunctionCallOutputItemListParam{
+					{OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: openai.String("https://host.example/LEAK")}},
+					{OfInputFile: &responses.ResponseInputFileContentParam{FileURL: openai.String("https://host.example/LEAK")}},
+				}),
 			}},
 		}
 		if _, err := c.Responses.New(bg, params); err != nil {
@@ -210,7 +215,7 @@ func TestContentOn(t *testing.T) {
 		a := attrs(one(t, rec))
 		has(t, decode(t, a["gen_ai.system_instructions"]), `"be brief"`)
 		in := decode(t, a["gen_ai.input.messages"])
-		has(t, in, `"question"`, `tool_call_response`, `[url removed]`)
+		has(t, in, `"question"`, `tool_call_response`, `see https://host.example/TEXT`, `"type":"uri"`)
 		hasNot(t, in, "LEAK")
 		has(t, decode(t, a["gen_ai.output.messages"]), `"ANSWER"`, `"arguments":{"id":"ARG"}`)
 	})
@@ -618,5 +623,51 @@ func TestStreamHelpers(t *testing.T) {
 			failed(t, s, "*apierror.Error")
 			want(t, s, map[string]any{"gen_ai.conversation.id": "lazy"})
 		})
+	}
+}
+
+// A whole answer followed by a dropped connection makes the Anthropic client try
+// again: the attempt that failed must not be billed.
+func TestFailedAttemptHasNoTokens(t *testing.T) {
+	n := 0
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if n++; n > 1 {
+			reply(200, messageBody)(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("retry-after-ms", "1")
+		_, _ = io.WriteString(w, messageBody)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	rec := record(t)
+	c := ant(url, logtideai.Options{CaptureContent: true}, aoption.WithMaxRetries(2))
+	if _, err := c.Messages.New(bg, msgParams("x")); err != nil {
+		t.Fatal(err)
+	}
+	s := ended(t, rec, 2)
+	failed(t, s[0], "")
+	want(t, s[0], map[string]any{
+		"gen_ai.usage.input_tokens": nil, "gen_ai.usage.output_tokens": nil,
+		"gen_ai.usage.cache_read.input_tokens": nil, "gen_ai.usage.cache_write.input_tokens": nil,
+		"gen_ai.output.messages": nil,
+	})
+	want(t, s[1], messageAttrs)
+	want(t, s[1], map[string]any{"http.request.resend_count": 1})
+}
+
+// The third attempt says it is the second resend.
+func TestResendCount(t *testing.T) {
+	rec := record(t)
+	c := oai(serve(t, reply(503, badRequest)), logtideai.Options{}, ooption.WithMaxRetries(2))
+	_, _ = c.Chat.Completions.New(bg, chatParams("x"))
+	for i, s := range ended(t, rec, 3) {
+		var count any
+		if i > 0 {
+			count = i
+		}
+		want(t, s, map[string]any{"http.request.resend_count": count, "gen_ai.usage.input_tokens": nil, "gen_ai.usage.output_tokens": nil})
 	}
 }

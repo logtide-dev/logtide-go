@@ -86,7 +86,7 @@ type Usage struct {
 	InputTokens              *int64
 	OutputTokens             *int64
 	CacheReadInputTokens     *int64
-	CacheCreationInputTokens *int64
+	CacheWriteInputTokens    *int64
 }
 
 // Int returns a pointer to n, for the fields of Usage.
@@ -239,7 +239,7 @@ func (c *Call) RecordUsage(u Usage) {
 			{"gen_ai.usage.input_tokens", u.InputTokens},
 			{"gen_ai.usage.output_tokens", u.OutputTokens},
 			{"gen_ai.usage.cache_read.input_tokens", u.CacheReadInputTokens},
-			{"gen_ai.usage.cache_creation.input_tokens", u.CacheCreationInputTokens},
+			{"gen_ai.usage.cache_write.input_tokens", u.CacheWriteInputTokens},
 		} {
 			if f.n != nil && *f.n >= 0 {
 				c.span.SetAttributes(attribute.Int64(f.key, *f.n))

@@ -48,7 +48,7 @@ func TestAnthropicIterations(t *testing.T) {
 		`{"type":"message","input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":0}]}`
 	want := map[string]any{
 		"gen_ai.usage.input_tokens": 84, "gen_ai.usage.output_tokens": 22,
-		"gen_ai.usage.cache_read.input_tokens": 33, "gen_ai.usage.cache_creation.input_tokens": 40,
+		"gen_ai.usage.cache_read.input_tokens": 33, "gen_ai.usage.cache_write.input_tokens": 40, "gen_ai.usage.cache_creation.input_tokens": nil,
 	}
 	answers := map[string]string{
 		"application/json": `{"id":"m","model":"c","usage":` + usage + `}`,
@@ -222,12 +222,12 @@ func TestRequestContentShapes(t *testing.T) {
 			[]string{`"modality":"image"`, `"raw"`, `"image/png"`, `"thought"`, `"web_search_call"`, `"arguments":{"a":1}`}},
 		"messages": {logtideai.Anthropic, "/v1/messages", `{"model":"m","system":"sys","messages":[
 			{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"redacted_thinking","data":"QUJD"},
-				{"type":"server_tool_use","id":"s","name":"web_search","input":{"url":"https://x.invalid/LEAK"}},
+				{"type":"server_tool_use","id":"s","name":"web_search","input":{"url":"https://x.invalid/QUERY"}},
 				{"type":"web_search_tool_result","content":[{"url":"https://x.invalid/LEAK"}]}]},
 			{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"abc"}},
 				{"type":"image","source":{"type":"file","file_id":"f1"}},{"type":"document","source":{"type":"content","content":"x"}},
-				{"type":"tool_result","tool_use_id":"s","content":"see https://x.invalid/LEAK"}]}]}`,
-			[]string{`"hm"`, `"redacted_thinking"`, `"web_search"`, `"text/plain"`, `"size":3`, `"modality":"image"`, `[url removed]`}},
+				{"type":"tool_result","tool_use_id":"s","content":"see https://x.invalid/TEXT"}]}]}`,
+			[]string{`"hm"`, `"redacted_thinking"`, `"web_search"`, `"url":"https://x.invalid/QUERY"`, `"text/plain"`, `"size":3`, `"modality":"image"`, `see https://x.invalid/TEXT`}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

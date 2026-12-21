@@ -26,7 +26,7 @@ var chatAttrs = map[string]any{
 	"gen_ai.request.model": "gpt-4o", "gen_ai.response.model": "gpt-4o-2024",
 	"gen_ai.response.id": "chatcmpl-1", "gen_ai.response.finish_reasons": []string{"tool_calls"},
 	"gen_ai.usage.input_tokens": 100, "gen_ai.usage.output_tokens": 7,
-	"gen_ai.usage.cache_read.input_tokens": 40, "gen_ai.usage.cache_creation.input_tokens": nil,
+	"gen_ai.usage.cache_read.input_tokens": 40, "gen_ai.usage.cache_write.input_tokens": nil, "gen_ai.usage.cache_creation.input_tokens": nil,
 	"gen_ai.input.messages": nil, "gen_ai.output.messages": nil, "gen_ai.conversation.id": nil,
 }
 
@@ -42,7 +42,7 @@ var messageAttrs = map[string]any{
 	"gen_ai.request.model": "claude-x", "gen_ai.response.model": "claude-x-1",
 	"gen_ai.response.id": "msg_1", "gen_ai.response.finish_reasons": []string{"tool_use"},
 	"gen_ai.usage.input_tokens": 45, "gen_ai.usage.output_tokens": 9,
-	"gen_ai.usage.cache_read.input_tokens": 30, "gen_ai.usage.cache_creation.input_tokens": 5,
+	"gen_ai.usage.cache_read.input_tokens": 30, "gen_ai.usage.cache_write.input_tokens": 5, "gen_ai.usage.cache_creation.input_tokens": nil,
 }
 
 func TestPlainCalls(t *testing.T) {

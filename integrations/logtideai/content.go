@@ -1,8 +1,8 @@
 package logtideai
 
 // Message content in the OpenTelemetry GenAI JSON shape, with files replaced by
-// their type and size, links removed and each attribute kept under a length
-// limit. Nothing here runs unless content capture is on.
+// their type and size, the links of files and images removed and each attribute
+// kept under a length limit. Nothing here runs unless content capture is on.
 
 import (
 	"bytes"
@@ -38,8 +38,7 @@ type Part struct {
 const maxContent = 10240
 
 var (
-	dataURL = regexp.MustCompile(`data:([\w.+-]+/[\w.+-]+)?(?:;[\w.+-]+=[^;,\s"']*)*(;base64)?,([A-Za-z0-9+/=_%.-]*)`)
-	link    = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftp|file|s3|gs)://[^\s"'<>\\]+`)
+	dataURL = regexp.MustCompile(`data:([\w.+-]+/[\w.+-]+)?(?:;[\w.+-]+=[^;,\s"']*)*;base64,([A-Za-z0-9+/=_-]+)`)
 	base64s = regexp.MustCompile(`^[A-Za-z0-9+/_\r\n-]+={0,2}$`)
 )
 
@@ -50,73 +49,87 @@ func base64Size(data string) int {
 	return len(strings.TrimRight(data, "=")) * 3 / 4
 }
 
-// scrubText removes files and links from a string. Text holding JSON (tool
-// results often do) is scrubbed value by value.
+// scrubText removes file bytes from a string. Links written in text stay.
 func scrubText(s string) string {
+	if len(s) >= longBinary && base64s.MatchString(s) {
+		return fmt.Sprintf("[binary data, %d bytes]", base64Size(s))
+	}
+	if !strings.Contains(s, ";base64,") {
+		return s
+	}
+	return dataURL.ReplaceAllStringFunc(s, func(m string) string {
+		g := dataURL.FindStringSubmatch(m)
+		return fmt.Sprintf("[file %s, %d bytes]", g[1], base64Size(g[2]))
+	})
+}
+
+// scrubData scrubs the arguments or the result of a tool, which are often JSON
+// in a string: files and links in there are found too.
+func scrubData(s string) string {
 	if t := strings.TrimSpace(s); len(t) > 1 && (t[0] == '{' || t[0] == '[') {
 		if v, ok := decodeJSON([]byte(t)); ok {
 			before := encodeJSON(v)
-			if after := encodeJSON(scrub(v)); after != before {
+			if after := encodeJSON(scrub(v, false, true)); after != before {
 				return after
 			}
 			return s
 		}
 	}
-	if len(s) >= longBinary && base64s.MatchString(s) {
-		return fmt.Sprintf("[binary data, %d bytes]", base64Size(s))
-	}
-	if strings.Contains(s, "data:") {
-		s = dataURL.ReplaceAllStringFunc(s, func(m string) string {
-			g := dataURL.FindStringSubmatch(m)
-			size := len(g[3])
-			if g[2] != "" {
-				size = base64Size(g[3])
-			}
-			return fmt.Sprintf("[file %s, %d bytes]", g[1], size)
-		})
-	}
-	if strings.Contains(s, "://") {
-		s = link.ReplaceAllString(s, "[url removed]")
-	}
-	return s
+	return scrubText(s)
 }
 
-// linkKeys name fields that hold a link or a file, whatever the object is.
-var linkKeys = map[string]bool{
-	"url": true, "uri": true, "href": true, "image_url": true, "file_url": true, "audio_url": true, "video_url": true,
-}
+var (
+	// fileTypes are the types of the parts that hold a file, an image or a link.
+	fileTypes = map[string]bool{
+		"image": true, "image_url": true, "input_image": true, "document": true, "file": true, "input_file": true,
+		"audio": true, "input_audio": true, "video": true, "blob": true, "uri": true, "url": true,
+		"link": true, "resource": true, "resource_link": true,
+	}
+	// fileLinkKeys name the link of a file wherever they are.
+	fileLinkKeys = map[string]bool{"image_url": true, "file_url": true, "audio_url": true, "video_url": true}
+	// linkKeys name a link only inside a file or link part.
+	linkKeys = map[string]bool{"url": true, "uri": true, "href": true}
+)
 
-// scrub walks a decoded JSON value and drops files and links at any depth.
-func scrub(v any) any {
+// scrub walks a decoded JSON value and, at any depth, replaces files by their
+// size and drops the links of file, image and link parts. inFile says that v is
+// inside such a part, inData that it belongs to the arguments or the result of a
+// tool.
+func scrub(v any, inFile, inData bool) any {
 	switch v := v.(type) {
 	case string:
+		if inData {
+			return scrubData(v)
+		}
 		return scrubText(v)
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = scrub(item)
+			out[i] = scrub(item, inFile, inData)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(v))
-		_, typed := v["media_type"]
-		if !typed {
-			_, typed = v["mime_type"]
-		}
-		binary := typed || v["type"] == "base64" || v["format"] != nil
+		typed := v["media_type"] != nil || v["mime_type"] != nil || v["mimeType"] != nil
+		kind := str(v, "type")
+		binary := typed || kind == "base64" || v["format"] != nil
+		inFile = inFile || typed || fileTypes[kind]
 		for key, item := range v {
 			s, isString := item.(string)
 			switch {
-			case isString && linkKeys[key] && !strings.HasPrefix(s, "data:"):
+			case isString && (fileLinkKeys[key] || inFile && linkKeys[key]) && !strings.HasPrefix(s, "data:"):
 				continue
-			case isString && (key == "file_data" || key == "b64_json" || key == "data" && binary):
+			case isString && (key == "file_data" || key == "b64_json" || binary && (key == "data" || key == "blob")):
 				if strings.HasPrefix(s, "data:") {
 					out[key] = scrubText(s)
 				} else {
 					out["size"] = base64Size(s)
 				}
+			case isString && kind == "text":
+				// a block of text is ordinary text, in a tool result too
+				out[key] = scrubText(s)
 			default:
-				out[key] = scrub(item)
+				out[key] = scrub(item, inFile, inData || key == "arguments" || key == "response")
 			}
 		}
 		return out
@@ -155,7 +168,7 @@ func generic(v any) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	return scrub(out), true
+	return scrub(out, false, false), true
 }
 
 func length(s string) int { return utf8.RuneCountInString(s) }
@@ -283,6 +296,10 @@ func valueJSON(value any) string {
 	v, ok := generic(value)
 	if !ok {
 		return ""
+	}
+	// a result that is JSON in a string is looked into as well
+	if s, isString := v.(string); isString {
+		v = scrubData(s)
 	}
 	if s := encodeJSON(v); length(s) <= maxContent {
 		return s
