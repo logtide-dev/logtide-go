@@ -38,6 +38,11 @@ jobs:
             exit 1
           fi
 
+      # its own module, so the SDK does not depend on the AI client libraries
+      - name: Run AI client tests
+        working-directory: integrations/logtideai/clienttest
+        run: go test -race ./...
+
       - name: Upload coverage to Codecov
         if: matrix.go == '1.23'
         uses: codecov/codecov-action@v4
