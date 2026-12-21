@@ -83,10 +83,10 @@ type CallInfo struct {
 // Usage holds token counts. A nil field was not reported and is left out.
 type Usage struct {
 	// InputTokens counts all input tokens, cached ones included.
-	InputTokens              *int64
-	OutputTokens             *int64
-	CacheReadInputTokens     *int64
-	CacheWriteInputTokens    *int64
+	InputTokens           *int64
+	OutputTokens          *int64
+	CacheReadInputTokens  *int64
+	CacheWriteInputTokens *int64
 }
 
 // Int returns a pointer to n, for the fields of Usage.

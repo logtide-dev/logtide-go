@@ -66,9 +66,9 @@ func anthropicUsage(usage map[string]any) Usage {
 		return total
 	}
 	u := Usage{
-		OutputTokens:             sum("output_tokens"),
-		CacheReadInputTokens:     sum("cache_read_input_tokens"),
-		CacheWriteInputTokens:    sum("cache_creation_input_tokens"),
+		OutputTokens:          sum("output_tokens"),
+		CacheReadInputTokens:  sum("cache_read_input_tokens"),
+		CacheWriteInputTokens: sum("cache_creation_input_tokens"),
 	}
 	if input := sum("input_tokens"); input != nil {
 		u.InputTokens = add(add(input, u.CacheReadInputTokens), u.CacheWriteInputTokens)

@@ -36,10 +36,10 @@ var chatEndpoint = endpoint{
 			details := object(usage["prompt_tokens_details"])
 			// OpenAI counts cached tokens in prompt_tokens already
 			c.RecordUsage(Usage{
-				InputTokens:              count(usage, "prompt_tokens"),
-				OutputTokens:             count(usage, "completion_tokens"),
-				CacheReadInputTokens:     count(details, "cached_tokens"),
-				CacheWriteInputTokens:    count(details, "cache_write_tokens"),
+				InputTokens:           count(usage, "prompt_tokens"),
+				OutputTokens:          count(usage, "completion_tokens"),
+				CacheReadInputTokens:  count(details, "cached_tokens"),
+				CacheWriteInputTokens: count(details, "cache_write_tokens"),
 			})
 		}
 		r := Response{Model: str(data, "model"), ID: str(data, "id")}
@@ -77,10 +77,10 @@ var responsesEndpoint = endpoint{
 		if usage := object(data["usage"]); usage != nil {
 			details := object(usage["input_tokens_details"])
 			c.RecordUsage(Usage{
-				InputTokens:              count(usage, "input_tokens"),
-				OutputTokens:             count(usage, "output_tokens"),
-				CacheReadInputTokens:     count(details, "cached_tokens"),
-				CacheWriteInputTokens:    count(details, "cache_write_tokens"),
+				InputTokens:           count(usage, "input_tokens"),
+				OutputTokens:          count(usage, "output_tokens"),
+				CacheReadInputTokens:  count(details, "cached_tokens"),
+				CacheWriteInputTokens: count(details, "cache_write_tokens"),
 			})
 		}
 		// the API has no finish reason: an incomplete answer says why, a
