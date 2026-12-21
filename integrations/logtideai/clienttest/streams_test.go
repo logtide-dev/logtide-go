@@ -16,7 +16,7 @@ import (
 	"github.com/logtide-dev/logtide-sdk-go/integrations/logtideai"
 )
 
-// A02. The server sends the last events only once the client has seen the first
+// The server sends the last events only once the client has seen the first
 // one, so a helper that buffered would hang here.
 func gated(t *testing.T, body string, first int) (string, chan struct{}) {
 	t.Helper()
@@ -98,7 +98,7 @@ func TestStreamsToTheEnd(t *testing.T) {
 	}
 }
 
-// A06, A09 on streams: the pieces are put back together.
+// The pieces are put back together.
 func TestStreamContent(t *testing.T) {
 	const tool = `{"type":"tool_call","id":"%","name":"get_order","arguments":{"id":"ARG"}}`
 	answer := func(id, reason string) string {
@@ -168,7 +168,6 @@ func head(body string, n int) string {
 	return strings.Join(strings.SplitAfter(body, "\n\n")[:n], "")
 }
 
-// A03
 func TestStreamAbandoned(t *testing.T) {
 	t.Run("closed", func(t *testing.T) {
 		rec := record(t)
@@ -275,7 +274,6 @@ func cutOff(t *testing.T, head string) string {
 	})
 }
 
-// A04
 func TestStreamFailsMidway(t *testing.T) {
 	read := func(t *testing.T, st stream) error {
 		t.Helper()

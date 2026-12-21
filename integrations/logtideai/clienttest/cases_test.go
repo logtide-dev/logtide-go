@@ -46,7 +46,7 @@ func (f *fakeLogTide) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const marker = "XQMARKERQX"
 
-// A08: the whole export is searched for the marker, on every kind of call.
+// The whole export is searched for the marker, on every kind of call.
 func TestContentOffExportsNoContent(t *testing.T) {
 	sink := &fakeLogTide{}
 	logTide := serve(t, sink.ServeHTTP)
@@ -144,7 +144,6 @@ func TestContentOffExportsNoContent(t *testing.T) {
 	}
 }
 
-// A09
 func TestContentOn(t *testing.T) {
 	on := logtideai.Options{CaptureContent: true}
 	decode := func(t *testing.T, v any) string {
@@ -247,7 +246,6 @@ func echo(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, strings.Replace(chatBody, "gpt-4o-2024", body.Model, 1))
 }
 
-// A10
 func TestConversation(t *testing.T) {
 	t.Run("concurrent", func(t *testing.T) {
 		rec := record(t)
@@ -312,7 +310,6 @@ func TestConversation(t *testing.T) {
 	})
 }
 
-// A11
 func TestNotInitialised(t *testing.T) {
 	otel.SetTracerProvider(noop.NewTracerProvider())
 	c := oai(serve(t, reply(200, chatBody)), logtideai.Options{CaptureContent: true})
@@ -390,7 +387,6 @@ func (f failingSpan) End(o ...trace.SpanEndOption) {
 	f.Span.End(o...)
 }
 
-// A12
 func TestHelperFailureLeavesTheCallAlone(t *testing.T) {
 	for _, where := range []string{"tracer", "start", "attributes", "end"} {
 		t.Run(where, func(t *testing.T) {
@@ -459,7 +455,7 @@ func toolLoop(t *testing.T, streaming, fail bool) string {
 	})
 }
 
-// A15: every lazy helper records one ended span for each request it sends, with
+// Every lazy helper records one ended span for each request it sends, with
 // the conversation and the parent of the context it was run with.
 func TestToolRunners(t *testing.T) {
 	params := anthropic.BetaToolRunnerParams{BetaMessageNewParams: betaParams("x")}
@@ -573,7 +569,7 @@ func TestOpenAIV1(t *testing.T) {
 	want(t, one(t, rec), chatAttrs)
 }
 
-// A15 for the stream helpers, including the beta responses of the OpenAI client.
+// The same for the stream helpers, including the beta responses of the OpenAI client.
 func TestStreamHelpers(t *testing.T) {
 	ctx := logtideai.WithConversation(bg, "lazy")
 	helpers := map[string]struct {

@@ -36,7 +36,7 @@ var responseAttrs = map[string]any{
 	"gen_ai.usage.input_tokens":      50, "gen_ai.usage.output_tokens": 5, "gen_ai.usage.cache_read.input_tokens": 20,
 }
 
-// A07: Anthropic counts cached tokens apart, so 10 + 30 + 5.
+// Anthropic counts cached tokens apart, so 10 + 30 + 5.
 var messageAttrs = map[string]any{
 	"gen_ai.operation.name": "chat", "gen_ai.provider.name": "anthropic",
 	"gen_ai.request.model": "claude-x", "gen_ai.response.model": "claude-x-1",
@@ -45,7 +45,6 @@ var messageAttrs = map[string]any{
 	"gen_ai.usage.cache_read.input_tokens": 30, "gen_ai.usage.cache_creation.input_tokens": 5,
 }
 
-// A01, A06, A07
 func TestPlainCalls(t *testing.T) {
 	t.Run("chat", func(t *testing.T) {
 		rec := record(t)
@@ -128,7 +127,6 @@ func TestPlainCalls(t *testing.T) {
 	})
 }
 
-// A13
 func TestEmbeddings(t *testing.T) {
 	rec := record(t)
 	c := oai(serve(t, reply(200, embeddingBody)), logtideai.Options{CaptureContent: true})
@@ -164,7 +162,6 @@ func TestLargeEmbeddings(t *testing.T) {
 
 const badRequest = `{"error":{"type":"invalid_request_error","code":"bad","message":"your prompt MARKER was refused"}}`
 
-// A05
 func TestProviderError(t *testing.T) {
 	t.Run("openai", func(t *testing.T) {
 		rec := record(t)
