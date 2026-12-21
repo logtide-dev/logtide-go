@@ -336,6 +336,11 @@ Spans go to the global OpenTelemetry tracer provider, so set up tracing first
 here, and without a provider the clients behave as if the middleware was not
 there.
 
+> **Anthropic users: keep `option.WithoutOpenTelemetry()` on the client.**
+> From 1.81 `anthropic-sdk-go` starts spans of its own whenever a tracer
+> provider is registered, so without that option every call appears twice and
+> its tokens are counted twice.
+
 ```go
 import (
     "github.com/anthropics/anthropic-sdk-go"
@@ -350,7 +355,7 @@ openaiClient := openai.NewClient(
     openaioption.WithMiddleware(logtideai.OpenAI(logtideai.Options{})))
 
 anthropicClient := anthropic.NewClient(
-    anthropicoption.WithoutOpenTelemetry(), // see below
+    anthropicoption.WithoutOpenTelemetry(), // required, see above
     anthropicoption.WithMiddleware(logtideai.Anthropic(logtideai.Options{})))
 
 ctx = logtideai.WithConversation(ctx, ticketID)
@@ -365,10 +370,6 @@ Recorded calls are chat completions, responses and embeddings for OpenAI, and
 messages (beta included) for Anthropic, with the tool runners. A span is a child
 of the span in the context you pass to the call.
 
-**Anthropic clients from 1.81 start spans of their own** whenever a tracer
-provider is registered. Keep `option.WithoutOpenTelemetry()` on the client, or
-every call appears twice and its tokens are counted twice.
-
 Options:
 
 ```go
@@ -382,7 +383,8 @@ logtideai.Options{
 
 With `CaptureContent: true` messages and system instructions are recorded in the
 OpenTelemetry GenAI shape. Images, audio and documents are replaced by their type
-and size, and URLs are removed. Each attribute is kept under 10 240 characters:
+and size, and the URLs of files, images and links given as message or tool result
+parts are removed. A URL written inside ordinary text stays. Each attribute is kept under 10 240 characters:
 the oldest messages are dropped first, then long strings are shortened.
 
 `gen_ai.usage.input_tokens` is always all input tokens, cached ones included,
@@ -413,8 +415,11 @@ defer tool.End()
 
 Good to know:
 
-- One span is recorded for each request sent. A call the client retries shows one
-  span per attempt, the later ones with `http.request.resend_count`.
+- A call the client retries shows one span per attempt, because the middleware
+  runs inside the client's retry loop. Only the attempt that succeeds carries
+  tokens, and `http.request.resend_count` is set from the second attempt on (1,
+  2, ...). It is read from the client's `X-Stainless-Retry-Count` header, so it
+  is missing if you remove or override that header.
 - A stream span ends when the stream delivers its last event, fails, is closed or
   its context is cancelled. Close your streams: one left open halfway records
   nothing. At most 1000 calls wait for their response to be read, older ones are
