@@ -1,10 +1,15 @@
 package logtideai_test
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/logtide-dev/logtide-sdk-go/integrations/logtideai"
 )
@@ -256,4 +261,98 @@ func TestLongAnswer(t *testing.T) {
 	s := one(t, rec)
 	wantAttr(t, s, "gen_ai.response.model", "e")
 	wantAttr(t, s, "gen_ai.usage.input_tokens", 9)
+}
+
+// An event too long to keep whole still yields its model, id and tokens, and
+// is still recognised as the last one.
+func TestOversizedStreamEvent(t *testing.T) {
+	long := strings.Repeat("a b ", 9<<18) // over 8 MiB
+	cases := map[string]struct {
+		mw           func(logtideai.Options) logtideai.Middleware
+		path, stream string
+		input        int
+	}{
+		"responses": {logtideai.OpenAI, "/v1/responses",
+			`data: {"type":"response.completed","response":{"id":"big_1","status":"completed","model":"m-1","output":[{"type":"message","content":[{"type":"output_text","text":"` +
+				long + `"}]}],"usage":{"input_tokens":7,"output_tokens":3}}}` + "\n\n", 7},
+		"chat": {logtideai.OpenAI, "/v1/chat/completions",
+			`data: {"id":"big_1","model":"m-1","choices":[{"index":0,"delta":{"content":"` + long +
+				`"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}` + "\n\ndata: [DONE]\n\n", 7},
+		"messages": {logtideai.Anthropic, "/v1/messages",
+			`event: message_start` + "\n" + `data: {"type":"message_start","message":{"id":"big_1","model":"m-1","content":[{"type":"text","text":"` +
+				long + `"}],"usage":{"input_tokens":7,"output_tokens":1}}}` + "\n\n" +
+				`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":3}}` + "\n\n", 7},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tp, rec := recorder()
+			res := send(t, tc.mw(logtideai.Options{TracerProvider: tp}), tc.path, `{"stream":true}`, 200, "text/event-stream", tc.stream)
+			// in pieces, as the network delivers it
+			var n int
+			buf := make([]byte, 32<<10)
+			for {
+				read, err := res.Body.Read(buf)
+				n += read
+				if err != nil {
+					break
+				}
+			}
+			_ = res.Body.Close()
+			if n != len(tc.stream) {
+				t.Errorf("read %d bytes of %d", n, len(tc.stream))
+			}
+			s := one(t, rec)
+			wantAttr(t, s, "gen_ai.response.id", "big_1")
+			wantAttr(t, s, "gen_ai.response.model", "m-1")
+			wantAttr(t, s, "gen_ai.usage.input_tokens", tc.input)
+			wantAttr(t, s, "gen_ai.usage.output_tokens", 3)
+		})
+	}
+}
+
+// Providers quote the input in their messages, and embedding input is never
+// recorded.
+func TestEmbeddingErrorsQuoteNothing(t *testing.T) {
+	const failure = `{"error":{"code":"bad","message":"cannot embed SECRET"}}`
+	for name, status := range map[string]int{"http error": 400, "inside a success": 200} {
+		t.Run(name, func(t *testing.T) {
+			tp, rec := recorder()
+			o := logtideai.Options{TracerProvider: tp, CaptureContent: true}
+			consume(t, send(t, logtideai.OpenAI(o), "/v1/embeddings", `{"model":"e","input":"SECRET"}`, status, "application/json", failure), failure)
+			s := one(t, rec)
+			if s.Status().Code != codes.Error || strings.Contains(dump(s), "SECRET") {
+				t.Errorf("%v %s", s.Status(), dump(s))
+			}
+		})
+	}
+	t.Run("manual", func(t *testing.T) {
+		tp, rec := recorder()
+		_, call := logtideai.StartCall(context.Background(), logtideai.CallInfo{Operation: "embeddings", Model: "e", TracerProvider: tp, CaptureContent: true})
+		call.RecordError(errors.New("cannot embed SECRET"))
+		call.End()
+		if s := one(t, rec); strings.Contains(dump(s), "SECRET") {
+			t.Error(dump(s))
+		}
+	})
+}
+
+// Cancelling with a cause is still the caller giving up on the stream.
+func TestStreamCancelledWithCause(t *testing.T) {
+	for _, streaming := range []bool{true, false} {
+		tp, rec := recorder()
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cause := errors.New("user left")
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://provider.invalid/v1/chat/completions",
+			strings.NewReader(`{"model":"m","stream":`+strconv.FormatBool(streaming)+`}`))
+		_, err := logtideai.OpenAI(logtideai.Options{TracerProvider: tp})(req, func(*http.Request) (*http.Response, error) {
+			cancel(cause)
+			return nil, context.Cause(ctx)
+		})
+		if err != cause {
+			t.Fatalf("error changed: %v", err)
+		}
+		if got := one(t, rec).Status().Code == codes.Error; got == streaming {
+			t.Errorf("streaming=%v: recorded as error=%v", streaming, got)
+		}
+	}
 }

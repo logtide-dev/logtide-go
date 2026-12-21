@@ -67,6 +67,8 @@ const (
 	// tailBody is kept of a longer one, where the usage is.
 	tailBody = 8 << 10
 	maxLine  = 8 << 20
+	// endEvent is kept of each end of a longer stream event.
+	endEvent = 64 << 10
 )
 
 // maxOpen caps the calls waiting for their response to be read; the oldest is
@@ -240,7 +242,7 @@ func (x *exchange) observe(res *http.Response, err error) {
 		if media == "text/event-stream" || (x.streaming && !strings.Contains(media, "json")) {
 			x.streaming = true
 			x.collector = x.endpoint.stream(x.call.capture)
-			x.events = &eventReader{handle: x.event}
+			x.events = &eventReader{handle: x.event, oversized: x.oversized}
 		}
 	}
 	res.Body = &watchedBody{body: res.Body, x: x}
@@ -322,6 +324,31 @@ func (x *exchange) event(data []byte) {
 	x.collector.add(event)
 }
 
+// oversized records an event too long to keep from its two ends, in the shape
+// the collectors read. It needs x.mu.
+func (x *exchange) oversized(head, tail []byte) {
+	found := outline(head, tail)
+	kind := ""
+	if i := bytes.Index(head, []byte(`"type":`)); i >= 0 {
+		_ = json.NewDecoder(bytes.NewReader(head[i+len(`"type":`):])).Decode(&kind)
+	}
+	event := found
+	switch {
+	case strings.HasPrefix(kind, "response."):
+		if status := strings.TrimPrefix(kind, "response."); status == "completed" || status == "incomplete" {
+			found["status"] = status
+		}
+		event = map[string]any{"type": kind, "response": found}
+	case kind == "message_start":
+		event = map[string]any{"type": kind, "message": found}
+	case kind != "":
+		found["type"] = kind
+	}
+	if data, err := json.Marshal(event); err == nil {
+		x.event(data)
+	}
+}
+
 var errorCode = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 // reported records a failure the provider put inside a successful response.
@@ -389,7 +416,8 @@ func (x *exchange) finishLocked(err error) {
 	x.close()
 	guard(func() { x.collect(err != nil) })
 	// a stream the caller gave up on is abandoned, not failed
-	if err != nil && (!x.streaming || !errors.Is(err, context.Canceled)) {
+	abandoned := x.streaming && (errors.Is(err, context.Canceled) || errors.Is(x.ctx.Err(), context.Canceled))
+	if err != nil && !abandoned {
 		x.call.RecordError(err)
 	}
 	x.body, x.tail, x.collector, x.events = nil, nil, nil, nil
@@ -430,8 +458,8 @@ func (x *exchange) apply(data map[string]any) {
 	}
 }
 
-// outline picks the model and the usage out of a response too long to
-// keep, such as a large batch of embeddings.
+// outline picks the model, the id and the usage out of the two ends of a
+// response or event too long to keep, such as a large batch of embeddings.
 func outline(head, tail []byte) map[string]any {
 	out := map[string]any{}
 	for _, key := range []string{"model", "usage"} {
@@ -447,6 +475,13 @@ func outline(head, tail []byte) map[string]any {
 				out[key] = v
 				break
 			}
+		}
+	}
+	// the first id is the one of the answer: later ones belong to what it holds
+	if i := bytes.Index(head, []byte(`"id":`)); i >= 0 {
+		var id string
+		if json.NewDecoder(bytes.NewReader(head[i+len(`"id":`):])).Decode(&id) == nil {
+			out["id"] = id
 		}
 	}
 	return out
@@ -487,28 +522,67 @@ func (w *watchedBody) Close() error {
 // eventReader splits a server-sent event stream as it goes by.
 type eventReader struct {
 	line, event []byte
-	handle      func(data []byte)
+	// long says that line outgrew maxLine: it then holds its start, and tail
+	// its end
+	long bool
+	tail []byte
+	// the two ends of the data of an event too long to keep
+	bigHead, bigTail []byte
+	handle           func(data []byte)
+	oversized        func(head, tail []byte)
 }
 
 func (r *eventReader) feed(p []byte) {
 	for {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
-			if len(r.line)+len(p) <= maxLine {
-				r.line = append(r.line, p...)
-			}
+			r.extend(p)
 			return
 		}
-		line := bytes.TrimSuffix(append(r.line, p[:i]...), []byte("\r"))
+		r.extend(p[:i])
+		r.endLine()
 		p = p[i+1:]
-		if len(line) == 0 {
-			if len(r.event) > 0 {
-				r.handle(r.event)
-			}
-			r.event = r.event[:0]
-		} else if data, ok := bytes.CutPrefix(line, []byte("data:")); ok && len(r.event)+len(data) <= maxLine {
-			r.event = append(append(r.event, bytes.TrimPrefix(data, []byte(" "))...), '\n')
-		}
-		r.line = r.line[:0]
 	}
+}
+
+// extend adds to the current line.
+func (r *eventReader) extend(p []byte) {
+	switch {
+	case r.long:
+		r.tail = append(r.tail, p...)
+		if len(r.tail) > 2*endEvent {
+			r.tail = append(r.tail[:0], r.tail[len(r.tail)-endEvent:]...)
+		}
+	case len(r.line)+len(p) <= maxLine:
+		r.line = append(r.line, p...)
+	default:
+		r.long = true
+		r.line = append(r.line, p...)
+		r.tail = bytes.Clone(r.line[len(r.line)-endEvent:])
+		r.line = bytes.Clone(r.line[:endEvent]) // lets the long buffer go
+	}
+}
+
+func (r *eventReader) endLine() {
+	line := bytes.TrimSuffix(r.line, []byte("\r"))
+	data, isData := bytes.CutPrefix(line, []byte("data:"))
+	data = bytes.TrimPrefix(data, []byte(" "))
+	switch {
+	case r.long:
+		if isData {
+			r.bigHead = bytes.Clone(data)
+			r.bigTail = bytes.Clone(bytes.TrimSuffix(r.tail[max(0, len(r.tail)-endEvent):], []byte("\r")))
+		}
+		r.long, r.tail = false, nil
+	case len(line) == 0:
+		if r.bigHead != nil {
+			r.oversized(r.bigHead, r.bigTail)
+		} else if len(r.event) > 0 {
+			r.handle(r.event)
+		}
+		r.bigHead, r.bigTail, r.event = nil, nil, r.event[:0]
+	case isData && len(r.event)+len(data) <= maxLine:
+		r.event = append(append(r.event, data...), '\n')
+	}
+	r.line = r.line[:0]
 }
