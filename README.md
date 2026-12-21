@@ -25,6 +25,7 @@
 - **Retry with backoff** — exponential backoff with jitter
 - **Circuit breaker** — prevents cascading failures
 - **OpenTelemetry** — trace/span IDs extracted automatically; span and metric exporters included
+- **AI calls**: OpenAI, Anthropic and other model calls recorded with conversations, tokens and errors
 - **log/slog handler** — route existing `slog` logging to LogTide with no code changes
 - **net/http middleware** — per-request scope isolation out of the box
 - **Thread-safe** — safe for concurrent use
@@ -319,6 +320,110 @@ span is active during measurement), each linked data point's entry inherits the
 exemplar's `trace_id`/`span_id`, and the full exemplar list is recorded under
 `metadata.metric.exemplars` — correlating metrics with the traces that produced
 them.
+
+---
+
+## AI calls
+
+`integrations/logtideai` records calls to language models as spans, so LogTide
+shows them as conversations with tokens and cost. It plugs into the request
+middleware of the official [openai-go](https://github.com/openai/openai-go) and
+[anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go) clients.
+This SDK does not depend on either: add the one you use.
+
+Spans go to the global OpenTelemetry tracer provider, so set up tracing first
+(see [One-call setup](#one-call-setup)). `logtide.Init` alone records nothing
+here, and without a provider the clients behave as if the middleware was not
+there.
+
+```go
+import (
+    "github.com/anthropics/anthropic-sdk-go"
+    anthropicoption "github.com/anthropics/anthropic-sdk-go/option"
+    "github.com/openai/openai-go/v3"
+    openaioption "github.com/openai/openai-go/v3/option"
+
+    "github.com/logtide-dev/logtide-sdk-go/integrations/logtideai"
+)
+
+openaiClient := openai.NewClient(
+    openaioption.WithMiddleware(logtideai.OpenAI(logtideai.Options{})))
+
+anthropicClient := anthropic.NewClient(
+    anthropicoption.WithoutOpenTelemetry(), // see below
+    anthropicoption.WithMiddleware(logtideai.Anthropic(logtideai.Options{})))
+
+ctx = logtideai.WithConversation(ctx, ticketID)
+stream := openaiClient.Chat.Completions.NewStreaming(ctx, params)
+defer stream.Close()
+for stream.Next() {
+    // ...
+}
+```
+
+Recorded calls are chat completions, responses and embeddings for OpenAI, and
+messages (beta included) for Anthropic, with the tool runners. A span is a child
+of the span in the context you pass to the call.
+
+**Anthropic clients from 1.81 start spans of their own** whenever a tracer
+provider is registered. Keep `option.WithoutOpenTelemetry()` on the client, or
+every call appears twice and its tokens are counted twice.
+
+Options:
+
+```go
+logtideai.Options{
+    CaptureContent: false,  // default: no prompts, answers, tool arguments or error messages
+    ConversationID: "abc",  // for every call of the client; WithConversation wins
+    Provider:       "groq", // for OpenAI or Anthropic compatible providers
+    TracerProvider: nil,    // default: the global one
+}
+```
+
+With `CaptureContent: true` messages and system instructions are recorded in the
+OpenTelemetry GenAI shape. Images, audio and documents are replaced by their type
+and size, and URLs are removed. Each attribute is kept under 10 240 characters:
+the oldest messages are dropped first, then long strings are shortened.
+
+`gen_ai.usage.input_tokens` is always all input tokens, cached ones included,
+also for Anthropic, which counts them apart. Streaming options are never added
+for you: to get token counts on OpenAI chat streams set
+`StreamOptions.IncludeUsage`.
+
+Other providers, and the tools your code runs for a model, are recorded by hand:
+
+```go
+ctx, call := logtideai.StartCall(ctx, logtideai.CallInfo{Provider: "mistral", Model: "mistral-large-latest"})
+defer call.End()
+
+answer, err := askMistral(ctx, question)
+if err != nil {
+    call.RecordError(err)
+    return err
+}
+call.RecordResponse(logtideai.Response{Model: answer.Model, ID: answer.ID, FinishReasons: []string{"stop"}})
+call.RecordUsage(logtideai.Usage{
+    InputTokens:  logtideai.Int(answer.PromptTokens), // cached tokens included
+    OutputTokens: logtideai.Int(answer.CompletionTokens),
+})
+
+_, tool := logtideai.StartCall(ctx, logtideai.CallInfo{Operation: "execute_tool", ToolName: "get_order"})
+defer tool.End()
+```
+
+Good to know:
+
+- One span is recorded for each request sent. A call the client retries shows one
+  span per attempt, the later ones with `http.request.resend_count`.
+- A stream span ends when the stream delivers its last event, fails, is closed or
+  its context is cancelled. Close your streams: one left open halfway records
+  nothing. At most 1000 calls wait for their response to be read, older ones are
+  dropped.
+- Add the Anthropic middleware before a Bedrock or Vertex option, which rewrite
+  the request path. These platforms are not tested.
+- Not recorded: the legacy completions endpoint, the Assistants, Realtime and
+  WebSocket APIs, batches, managed agent sessions, and reading back a background
+  response.
 
 ---
 

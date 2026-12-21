@@ -10,7 +10,7 @@ import (
 )
 
 // sdkVersion is embedded in the User-Agent header and SDK metadata.
-const sdkVersion = "1.1.0"
+const sdkVersion = "1.2.0"
 
 // Version is the SDK version, reported as the instrumentation scope version of
 // the spans the SDK creates.
