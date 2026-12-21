@@ -1,0 +1,512 @@
+package logtideai
+
+// The middleware sits between the client and its HTTP transport. It reads a
+// copy of the request body, and watches the response body while the client
+// reads it: every byte is handed on as it arrives and nothing is read that the
+// client did not ask for.
+
+import (
+	"bytes"
+	"container/list"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// Middleware is the request middleware of the official OpenAI and Anthropic
+// clients: their option.Middleware is an alias of this same type.
+type Middleware = func(*http.Request, func(*http.Request) (*http.Response, error)) (*http.Response, error)
+
+// Options configures a client middleware.
+type Options struct {
+	// CaptureContent records messages, system instructions and error messages.
+	// Default false.
+	CaptureContent bool
+	// ConversationID is the conversation of every call of the client;
+	// WithConversation wins over it.
+	ConversationID string
+	// Provider replaces gen_ai.provider.name, for OpenAI or Anthropic
+	// compatible providers.
+	Provider string
+	// TracerProvider replaces the global one.
+	TracerProvider trace.TracerProvider
+}
+
+// endpoint tells how to read the requests and answers of one API.
+type endpoint struct {
+	operation string
+	// request returns the content of a request body.
+	request func(body map[string]any) (system []Part, input []Message)
+	// response records a response body.
+	response func(c *Call, data map[string]any)
+	// stream collects events into the shape response reads.
+	stream func(capture bool) collector
+}
+
+type collector interface {
+	add(event map[string]any)
+	result() map[string]any
+}
+
+// apiErrorType is the type of the error both clients return for an HTTP status.
+const apiErrorType = "*apierror.Error"
+
+const (
+	// maxBody is how much of a response is kept to be parsed.
+	maxBody = 4 << 20
+	// tailBody is kept of a longer one, where the usage is.
+	tailBody = 8 << 10
+	maxLine  = 8 << 20
+)
+
+// maxOpen caps the calls waiting for their response to be read; the oldest is
+// then dropped without being exported.
+const maxOpen = 1000
+
+var open = struct {
+	sync.Mutex
+	calls list.List
+}{}
+
+// installed marks a request already being recorded.
+type installed struct{}
+
+func middleware(provider string, find func(path string) *endpoint, o Options) Middleware {
+	if o.Provider != "" {
+		provider = o.Provider
+	}
+	return func(req *http.Request, next func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+		var x *exchange
+		guard(func() {
+			if req.Method != http.MethodPost || req.Context().Value(installed{}) != nil {
+				return
+			}
+			if e := find(strings.TrimSuffix(req.URL.Path, "/")); e != nil {
+				x = begin(req, provider, e, o)
+			}
+		})
+		if x == nil {
+			return next(req)
+		}
+		returned := false
+		defer func() {
+			if !returned {
+				x.finish(errors.New("panic"))
+			}
+		}()
+		res, err := next(req.WithContext(context.WithValue(req.Context(), installed{}, true)))
+		returned = true
+		guard(func() { x.observe(res, err) })
+		return res, err
+	}
+}
+
+// requestHead is what is read of a request whose content is not captured.
+type requestHead struct {
+	Model        string `json:"model"`
+	Stream       bool   `json:"stream"`
+	Conversation any    `json:"conversation"`
+}
+
+// copyBody reads the body through GetBody, leaving req.Body to be sent.
+func copyBody(req *http.Request) []byte {
+	if req.GetBody == nil {
+		return nil
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil
+	}
+	data, err := io.ReadAll(body)
+	_ = body.Close()
+	// some clients rewind one shared reader instead of making a new one
+	if again, errAgain := req.GetBody(); errAgain == nil {
+		_ = again.Close()
+	}
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// begin starts the span of one request, or returns nil. The request is only
+// read once the span turns out to be recorded.
+func begin(req *http.Request, provider string, e *endpoint, o Options) *exchange {
+	ctx := req.Context()
+	id := conversation(ctx)
+	if id == "" {
+		id = o.ConversationID
+	}
+	_, call := start(ctx, CallInfo{
+		Operation: e.operation, Provider: provider, ConversationID: id,
+		CaptureContent: o.CaptureContent, TracerProvider: o.TracerProvider,
+	})
+	if call == nil {
+		return nil
+	}
+	x := &exchange{ctx: ctx, endpoint: e, call: call}
+	guard(func() { x.describe(req, id) })
+	return x
+}
+
+// exchange follows one request until its answer is known.
+type exchange struct {
+	mu       sync.Mutex
+	ctx      context.Context
+	call     *Call
+	endpoint *endpoint
+	// streaming is what the request asked for.
+	streaming bool
+	done      bool
+	stop      func() bool
+	place     *list.Element // in open
+
+	// what was read of the response
+	events    *eventReader
+	collector collector
+	body      []byte
+	tail      []byte
+	overflow  bool
+	last      bool // the stream delivered its last event
+	failure   bool // an HTTP error status: the body only holds the message
+}
+
+// describe records the request.
+func (x *exchange) describe(req *http.Request, id string) {
+	span := x.call.span
+	if n, err := strconv.Atoi(req.Header.Get("X-Stainless-Retry-Count")); err == nil && n > 0 {
+		span.SetAttributes(attribute.Int("http.request.resend_count", n))
+	}
+	data := copyBody(req)
+	var head requestHead
+	// a field of an unexpected type leaves the others decoded
+	_ = json.Unmarshal(data, &head)
+	x.streaming = head.Stream
+	if head.Model != "" {
+		span.SetName(x.endpoint.operation + " " + head.Model)
+		span.SetAttributes(attribute.String("gen_ai.request.model", head.Model))
+	}
+	if id == "" {
+		if s, ok := head.Conversation.(string); ok {
+			id = s
+		} else {
+			id = str(object(head.Conversation), "id")
+		}
+		x.call.set("gen_ai.conversation.id", id)
+	}
+	if x.call.capture && x.endpoint.request != nil {
+		if body, ok := decodeJSON(data); ok {
+			system, input := x.endpoint.request(object(body))
+			x.call.set("gen_ai.system_instructions", partsJSON(system))
+			x.call.set("gen_ai.input.messages", messagesJSON(input))
+		}
+	}
+}
+
+// observe looks at what the transport returned and either ends the span or
+// puts a watcher on the response body.
+func (x *exchange) observe(res *http.Response, err error) {
+	if err != nil || res == nil {
+		x.finish(err)
+		return
+	}
+	hasBody := res.Body != nil && res.Body != http.NoBody
+	if res.StatusCode >= http.StatusBadRequest {
+		x.call.do(func() {
+			x.call.span.SetAttributes(attribute.Int("http.response.status_code", res.StatusCode))
+		})
+		x.failure = true
+		// the message is only in the body, and only wanted with content on
+		if !x.call.capture || !hasBody {
+			x.finish(nil)
+			return
+		}
+	} else {
+		if !hasBody {
+			x.finish(nil)
+			return
+		}
+		media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		if media == "text/event-stream" || (x.streaming && !strings.Contains(media, "json")) {
+			x.streaming = true
+			x.collector = x.endpoint.stream(x.call.capture)
+			x.events = &eventReader{handle: x.event}
+		}
+	}
+	res.Body = &watchedBody{body: res.Body, x: x}
+	// a caller may give up without reading or closing
+	stop := context.AfterFunc(x.ctx, func() { x.finish(x.ctx.Err()) })
+	if oldest := x.watch(stop); oldest != nil {
+		oldest.forget()
+	}
+}
+
+// watch counts x among the open calls and returns the one it pushes out.
+func (x *exchange) watch(stop func() bool) (oldest *exchange) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.stop = stop
+	if x.done {
+		return nil
+	}
+	open.Lock()
+	defer open.Unlock()
+	x.place = open.calls.PushBack(x)
+	if open.calls.Len() > maxOpen {
+		oldest, _ = open.calls.Remove(open.calls.Front()).(*exchange)
+	}
+	return oldest
+}
+
+// close marks x done and releases what it holds. It needs x.mu.
+func (x *exchange) close() {
+	x.done = true
+	if x.stop != nil {
+		x.stop()
+	}
+	if x.place != nil {
+		open.Lock()
+		open.calls.Remove(x.place) // a no-op once pushed out
+		open.Unlock()
+	}
+}
+
+// forget gives up on a call: its span is never ended, so never exported.
+func (x *exchange) forget() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.done {
+		return
+	}
+	x.close()
+	x.body, x.tail, x.collector, x.events = nil, nil, nil, nil
+}
+
+// event records one event of a stream. It needs x.mu.
+func (x *exchange) event(data []byte) {
+	if x.last {
+		return
+	}
+	if bytes.HasPrefix(data, []byte("[DONE]")) {
+		x.last = true
+		return
+	}
+	v, ok := decodeJSON(data)
+	if !ok {
+		return
+	}
+	event := object(v)
+	if failure := object(event["error"]); failure != nil {
+		x.reported(failure)
+		x.last = true
+		return
+	}
+	switch str(event, "type") {
+	case "error":
+		x.reported(event)
+		x.last = true
+		return
+	case "message_stop", "response.completed", "response.incomplete", "response.failed":
+		x.last = true
+	}
+	x.collector.add(event)
+}
+
+var errorCode = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// reported records a failure the provider put inside a successful response.
+func (x *exchange) reported(failure map[string]any) {
+	errorType := "response_failed"
+	for _, key := range []string{"code", "type"} {
+		// a short code is safe to record; anything longer could be free text
+		if code := str(failure, key); code != "error" && errorCode.MatchString(code) {
+			errorType = code
+			break
+		}
+	}
+	message := ""
+	if x.call.capture {
+		message = str(failure, "message")
+	}
+	x.call.do(func() { x.call.fail(errorType, message) })
+}
+
+// data receives what the client just read.
+func (x *exchange) data(p []byte) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.done {
+		return
+	}
+	if x.events != nil {
+		x.events.feed(p)
+		// the caller may well stop here without closing the stream
+		if x.last {
+			x.finishLocked(nil)
+		}
+		return
+	}
+	if room := maxBody - len(x.body); room > 0 {
+		n := min(room, len(p))
+		x.body = append(x.body, p[:n]...)
+		p = p[n:]
+	}
+	if len(p) == 0 {
+		return
+	}
+	if !x.overflow {
+		x.overflow = true
+		x.tail = append(x.tail, x.body[len(x.body)-tailBody:]...)
+	}
+	x.tail = append(x.tail, p...)
+	if len(x.tail) > 2*tailBody {
+		x.tail = append(x.tail[:0], x.tail[len(x.tail)-tailBody:]...)
+	}
+}
+
+// finish records what was collected and ends the span; only the first time
+// counts. err is what stopped the request or the reading of its answer.
+func (x *exchange) finish(err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.finishLocked(err)
+}
+
+func (x *exchange) finishLocked(err error) {
+	if x.done {
+		return
+	}
+	x.close()
+	guard(x.collect)
+	// a stream the caller gave up on is abandoned, not failed
+	if err != nil && !(x.streaming && errors.Is(err, context.Canceled)) {
+		x.call.RecordError(err)
+	}
+	x.body, x.tail, x.collector, x.events = nil, nil, nil, nil
+	x.call.End()
+}
+
+// collect records the response. It needs x.mu.
+func (x *exchange) collect() {
+	switch {
+	case x.failure:
+		message := ""
+		if v, ok := decodeJSON(x.body); ok {
+			message = str(object(object(v)["error"]), "message")
+		}
+		x.call.do(func() { x.call.fail(apiErrorType, message) })
+	case x.collector != nil:
+		x.apply(x.collector.result())
+	case len(x.body) > 0:
+		if x.overflow {
+			x.apply(outline(x.body, x.tail))
+		} else if v, ok := decodeJSON(x.body); ok {
+			x.apply(object(v))
+		}
+	}
+}
+
+func (x *exchange) apply(data map[string]any) {
+	if data == nil {
+		return
+	}
+	x.endpoint.response(x.call, data)
+	if failure := object(data["error"]); failure != nil {
+		x.reported(failure)
+	} else if str(data, "status") == "failed" {
+		x.reported(nil)
+	}
+}
+
+// outline picks the model and the usage out of a response too long to
+// keep, such as a large batch of embeddings.
+func outline(head, tail []byte) map[string]any {
+	out := map[string]any{}
+	for _, key := range []string{"model", "usage"} {
+		for _, part := range [][]byte{tail, head} {
+			i := bytes.LastIndex(part, []byte(`"`+key+`":`))
+			if i < 0 {
+				continue
+			}
+			var v any
+			d := json.NewDecoder(bytes.NewReader(part[i+len(key)+3:]))
+			d.UseNumber()
+			if d.Decode(&v) == nil {
+				out[key] = v
+				break
+			}
+		}
+	}
+	return out
+}
+
+// watchedBody hands the response body to the client unchanged.
+type watchedBody struct {
+	body io.ReadCloser
+	x    *exchange
+}
+
+func (w *watchedBody) Read(p []byte) (int, error) {
+	n, err := w.body.Read(p)
+	guard(func() {
+		if n > 0 {
+			w.x.data(p[:n])
+		}
+		switch {
+		case err == io.EOF:
+			w.x.finish(nil)
+		case err != nil:
+			if cause := w.x.ctx.Err(); cause != nil {
+				w.x.finish(cause)
+			} else {
+				w.x.finish(err)
+			}
+		}
+	})
+	return n, err
+}
+
+func (w *watchedBody) Close() error {
+	err := w.body.Close()
+	guard(func() { w.x.finish(nil) })
+	return err
+}
+
+// eventReader splits a server-sent event stream as it goes by.
+type eventReader struct {
+	line, event []byte
+	handle      func(data []byte)
+}
+
+func (r *eventReader) feed(p []byte) {
+	for {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			if len(r.line)+len(p) <= maxLine {
+				r.line = append(r.line, p...)
+			}
+			return
+		}
+		line := bytes.TrimSuffix(append(r.line, p[:i]...), []byte("\r"))
+		p = p[i+1:]
+		if len(line) == 0 {
+			if len(r.event) > 0 {
+				r.handle(r.event)
+			}
+			r.event = r.event[:0]
+		} else if data, ok := bytes.CutPrefix(line, []byte("data:")); ok && len(r.event)+len(data) <= maxLine {
+			r.event = append(append(r.event, bytes.TrimPrefix(data, []byte(" "))...), '\n')
+		}
+		r.line = r.line[:0]
+	}
+}
