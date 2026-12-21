@@ -41,12 +41,12 @@ func Middleware(next http.Handler) http.Handler {
 			if ss != nil {
 				// Logs written outside the request context still correlate.
 				sc := ss.span.SpanContext()
-				s.SetTraceContext(sc.TraceID().String(), sc.SpanID().String())
+				s.SetTraceContextSampled(sc.TraceID().String(), sc.SpanID().String(), sc.IsSampled())
 			} else if tp := r.Header.Get("Traceparent"); tp != "" {
 				// No tracer provider: parse and store W3C traceparent if present.
-				traceID, spanID, _, err := logtide.ParseTraceparent(tp)
+				traceID, spanID, sampled, err := logtide.ParseTraceparent(tp)
 				if err == nil {
-					s.SetTraceContext(traceID, spanID)
+					s.SetTraceContextSampled(traceID, spanID, sampled)
 				}
 			}
 		})

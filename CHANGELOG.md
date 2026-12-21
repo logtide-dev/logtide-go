@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `logtideai.OpenAI(options)` and `logtideai.Anthropic(options)`: request middleware for the official `openai-go` and `anthropic-sdk-go` clients, streaming and tool runners included. The SDK does not depend on either client
 - `logtideai.StartCall` for other providers and for tool executions, `logtideai.WithConversation` to group the calls of one conversation
 - prompts, answers, tool arguments and error messages are not recorded unless `CaptureContent` is set
+- `Scope.SetTraceContextSampled` and `Scope.TraceSampled`: a scope keeps the sampled flag of its trace context
+
+### Fixed
+
+- `nethttp.Middleware` without a tracer provider keeps the sampled flag of an inbound `traceparent`, so AI calls under an unsampled trace are not recorded
 
 ## [1.1.0] - 2026-12-17
 

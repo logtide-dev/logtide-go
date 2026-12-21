@@ -283,3 +283,46 @@ func TestURLsInTextStay(t *testing.T) {
 		t.Errorf("message changed: %q", s.Status().Description)
 	}
 }
+
+// Only the format of an audio input marks data as a file.
+func TestFormatIsOrdinaryData(t *testing.T) {
+	tp, rec := recorder()
+	_, call := logtideai.StartCall(context.Background(), logtideai.CallInfo{
+		Operation: "execute_tool", ToolName: "export", TracerProvider: tp, CaptureContent: true,
+		ToolArguments: map[string]any{"format": "csv", "data": "a,b,c"},
+	})
+	call.RecordResponse(logtideai.Response{ToolResult: []any{
+		map[string]any{"type": "input_audio", "input_audio": map[string]any{"format": "wav", "data": "QUJD"}},
+		map[string]any{"type": "input_audio", "format": "wav", "data": "REVG"},
+	}})
+	call.End()
+	s := one(t, rec)
+	wantAttr(t, s, "gen_ai.tool.call.arguments", `{"data":"a,b,c","format":"csv"}`)
+	got, _ := attrs(s)["gen_ai.tool.call.result"].(string)
+	if strings.Contains(got, "QUJD") || strings.Contains(got, "REVG") || !strings.Contains(got, `"size":3`) {
+		t.Errorf("audio kept: %s", got)
+	}
+}
+
+// A trace the caller did not sample stays unsampled when the parent comes from
+// the scope.
+func TestUnsampledScopeParent(t *testing.T) {
+	tp, rec := recorder()
+	scope := logtide.NewScope(1)
+	scope.SetTraceContextSampled("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", false)
+	for _, ctx := range []context.Context{
+		logtide.WithScope(context.Background(), scope),
+		logtide.WithScope(context.Background(), scope.Clone()),
+	} {
+		_, call := logtideai.StartCall(ctx, logtideai.CallInfo{Model: "m", TracerProvider: tp})
+		call.End()
+	}
+	if n := len(rec.Started()); n != 0 {
+		t.Errorf("%d spans recorded on an unsampled trace", n)
+	}
+	// setting a context without a flag means sampled, as before
+	scope.SetTraceContext("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331")
+	_, call := logtideai.StartCall(logtide.WithScope(context.Background(), scope), logtideai.CallInfo{Model: "m", TracerProvider: tp})
+	call.End()
+	one(t, rec)
+}

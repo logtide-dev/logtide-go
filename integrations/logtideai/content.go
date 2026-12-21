@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -112,7 +113,7 @@ func scrub(v any, inFile, inData bool) any {
 		out := make(map[string]any, len(v))
 		typed := v["media_type"] != nil || v["mime_type"] != nil || v["mimeType"] != nil
 		kind := str(v, "type")
-		binary := typed || kind == "base64" || v["format"] != nil
+		binary := typed || kind == "base64" || kind == "input_audio"
 		inFile = inFile || typed || fileTypes[kind]
 		for key, item := range v {
 			s, isString := item.(string)
@@ -125,6 +126,12 @@ func scrub(v any, inFile, inData bool) any {
 				} else {
 					out["size"] = base64Size(s)
 				}
+			case key == "input_audio" && object(item) != nil:
+				audio := maps.Clone(object(item))
+				audio["type"] = "input_audio"
+				clean := object(scrub(audio, true, inData))
+				delete(clean, "type")
+				out[key] = clean
 			case isString && kind == "text":
 				// a block of text is ordinary text, in a tool result too
 				out[key] = scrubText(s)

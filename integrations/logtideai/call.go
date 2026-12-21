@@ -155,8 +155,12 @@ func parentContext(ctx context.Context) context.Context {
 	if err1 != nil || err2 != nil {
 		return ctx
 	}
+	var flags trace.TraceFlags
+	if scope.TraceSampled() {
+		flags = trace.FlagsSampled
+	}
 	return trace.ContextWithRemoteSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID: tid, SpanID: sid, TraceFlags: trace.FlagsSampled, Remote: true,
+		TraceID: tid, SpanID: sid, TraceFlags: flags, Remote: true,
 	}))
 }
 
@@ -197,8 +201,9 @@ func start(ctx context.Context, info CallInfo) (context.Context, *Call) {
 		return ctx, nil
 	}
 
-	call := &Call{span: span, capture: info.CaptureContent}
-	if info.CaptureContent && operation != opEmbeddings {
+	// embedding input is never recorded, so neither is a message that may quote it
+	call := &Call{span: span, capture: info.CaptureContent && operation != opEmbeddings}
+	if call.capture {
 		guard(func() {
 			call.set("gen_ai.system_instructions", partsJSON(info.SystemInstructions))
 			call.set("gen_ai.input.messages", messagesJSON(info.InputMessages))
