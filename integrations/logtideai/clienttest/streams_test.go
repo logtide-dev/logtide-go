@@ -174,8 +174,10 @@ func TestStreamAbandoned(t *testing.T) {
 		rec := record(t)
 		c := ant(hang(t, head(messageStream, 3)), logtideai.Options{CaptureContent: true})
 		st := c.Messages.NewStreaming(bg, msgParams("hi"))
-		if !st.Next() || !st.Next() || !st.Next() {
-			t.Fatal(st.Err())
+		for range 3 {
+			if !st.Next() {
+				t.Fatal(st.Err())
+			}
 		}
 		if len(rec.Ended()) != 0 {
 			t.Fatal("ended while open")

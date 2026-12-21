@@ -389,7 +389,7 @@ func (x *exchange) finishLocked(err error) {
 	x.close()
 	guard(x.collect)
 	// a stream the caller gave up on is abandoned, not failed
-	if err != nil && !(x.streaming && errors.Is(err, context.Canceled)) {
+	if err != nil && (!x.streaming || !errors.Is(err, context.Canceled)) {
 		x.call.RecordError(err)
 	}
 	x.body, x.tail, x.collector, x.events = nil, nil, nil, nil

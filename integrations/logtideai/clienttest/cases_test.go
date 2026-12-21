@@ -312,17 +312,13 @@ func TestConversation(t *testing.T) {
 	})
 }
 
-type countingBody struct{ calls int }
-
 // A11
 func TestNotInitialised(t *testing.T) {
 	otel.SetTracerProvider(noop.NewTracerProvider())
-	var got countingBody
 	c := oai(serve(t, reply(200, chatBody)), logtideai.Options{CaptureContent: true})
 	params := chatParams("x")
 	before, _ := json.Marshal(params)
-	ctx := context.WithValue(bg, countingBody{}, &got)
-	res, err := c.Chat.Completions.New(ctx, params)
+	res, err := c.Chat.Completions.New(bg, params)
 	after, _ := json.Marshal(params)
 	if err != nil || res.RawJSON() != chatBody || string(before) != string(after) {
 		t.Fatal(err)
