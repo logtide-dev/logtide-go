@@ -180,3 +180,40 @@ func TestHugeErrorIsTrimmed(t *testing.T) {
 		t.Errorf("%d bytes", s.bodies[0])
 	}
 }
+
+// hostname is the option of the contract, ServerName its older name.
+func TestHostnameOption(t *testing.T) {
+	system, _ := os.Hostname()
+	cases := map[string]struct {
+		hostname   *string
+		serverName string
+		want       string
+	}{
+		"default":               {nil, "", system},
+		"older name":            {nil, "old", "old"},
+		"hostname":              {logtide.String("new"), "", "new"},
+		"hostname wins":         {logtide.String("new"), "old", "new"},
+		"empty sends none":      {logtide.String(""), "", ""},
+		"empty wins over older": {logtide.String(""), "old", ""},
+	}
+	for name, c := range cases {
+		var got *logtide.LogEntry
+		client, err := logtide.NewClient(logtide.ClientOptions{
+			Service: "s", Transport: logtide.NoopTransport{}, Hostname: c.hostname, ServerName: c.serverName,
+			BeforeSend: func(e *logtide.LogEntry, _ *logtide.EventHint) *logtide.LogEntry { got = e; return e },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Info(context.Background(), "m", nil)
+		top, md := wire(t, *got)
+		sent, present := top["hostname"]
+		if c.want == "" {
+			if present || md["server_name"] != nil {
+				t.Errorf("%s: hostname %v, server_name %v", name, sent, md["server_name"])
+			}
+		} else if sent != c.want {
+			t.Errorf("%s: hostname %v, want %s", name, sent, c.want)
+		}
+	}
+}

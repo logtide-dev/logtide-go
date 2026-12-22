@@ -108,7 +108,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	c := &Client{
 		opts:       opts,
 		dsn:        dsn,
-		serverName: resolveServerName(opts.ServerName),
+		serverName: resolveHostname(opts),
 	}
 
 	if opts.Transport != nil {

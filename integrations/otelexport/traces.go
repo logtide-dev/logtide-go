@@ -160,7 +160,7 @@ func (e *Exporter) mergeResource(in *resource.Resource, o logtide.ClientOptions)
 	add("service.name", o.Service)
 	add("service.version", o.Release)
 	add("deployment.environment", o.Environment)
-	add("host.name", hostName(o.ServerName))
+	add("host.name", hostName(o))
 	schema := ""
 	if in != nil {
 		schema = in.SchemaURL()
@@ -181,11 +181,14 @@ func (closer) Shutdown(context.Context) error {
 	return nil
 }
 
-// hostName is the host.name of the spans: the client's ServerName, else the
-// system's.
-func hostName(configured string) string {
-	if configured != "" {
-		return configured
+// hostName is the host.name of the spans, by the rules of the client's Hostname
+// and ServerName options; empty means none.
+func hostName(o logtide.ClientOptions) string {
+	if o.Hostname != nil {
+		return *o.Hostname
+	}
+	if o.ServerName != "" {
+		return o.ServerName
 	}
 	name, err := os.Hostname()
 	if err != nil {
@@ -309,13 +312,13 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 	if opts.Environment != "" {
 		attrs = append(attrs, attribute.String("deployment.environment", opts.Environment))
 	}
-	serverName := ""
+	var client logtide.ClientOptions
 	if c := logtide.CurrentHub().Client(); c != nil {
-		serverName = c.Options().ServerName
+		client = c.Options()
 	}
 	// a host.name the environment already gives the resource is kept
 	if _, set := resource.Default().Set().Value("host.name"); !set {
-		if host := hostName(serverName); host != "" {
+		if host := hostName(client); host != "" {
 			attrs = append(attrs, attribute.String("host.name", host))
 		}
 	}

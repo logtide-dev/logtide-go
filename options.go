@@ -30,8 +30,13 @@ type ClientOptions struct {
 	// Environment is the deployment environment ("production", "staging", …).
 	Environment string
 
-	// ServerName overrides the hostname attached to every log entry.
-	// Defaults to os.Hostname().
+	// Hostname is the host name of the logs (hostname) and of the spans
+	// (host.name). Nil means the system's name, or ServerName when that is set;
+	// an empty string sends none. Set it with logtide.String.
+	Hostname *string
+
+	// ServerName is the older name of Hostname and still works. Hostname wins
+	// when both are set.
 	ServerName string
 
 	// Debug enables verbose SDK-internal logging to DebugWriter.
@@ -138,6 +143,10 @@ type ClientOptions struct {
 // Bool returns a pointer to v. Use with pointer-bool fields in ClientOptions
 // such as AttachStacktrace to distinguish an explicit false from the zero value.
 func Bool(v bool) *bool { return &v }
+
+// String returns a pointer to v, for pointer-string fields such as Hostname,
+// where an explicit empty string differs from not set.
+func String(v string) *string { return &v }
 
 // NewClientOptions returns ClientOptions pre-filled with safe defaults.
 func NewClientOptions() ClientOptions {

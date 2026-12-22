@@ -109,6 +109,7 @@ opts.DSN                    = "https://lp_abc@api.logtide.dev"
 opts.Service                = "my-service"       // required
 opts.Release                = "v1.2.3"
 opts.Environment            = "production"
+opts.Hostname               = logtide.String("web-1") // default: the system's name, "" sends none
 opts.Tags                   = map[string]string{"region": "eu-west-1"}
 opts.BatchSize              = 100                // entries per request, at most 1000
 opts.FlushInterval          = 5 * time.Second
@@ -182,8 +183,9 @@ A client you create yourself with `NewClient` has no global scope: pass one with
 In metadata, an `error` is recorded with its type, message and causes, integers
 beyond 2^53 as strings, and `NaN` and infinities as the strings `"NaN"`,
 `"Infinity"` and `"-Infinity"`. Fields inside your own structs follow the rules
-of `encoding/json`. Every entry carries the host name (`ServerName`, by default
-the system's), and spans have it as `host.name`.
+of `encoding/json`. Every entry carries the host name (`Hostname`, by default
+the system's), and spans have it as `host.name`. `ServerName`, the older name of
+the option, still works; `Hostname` wins when both are set.
 
 ---
 

@@ -38,6 +38,7 @@ A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
 
 ### Added
 
+- `ClientOptions.Hostname` and `logtide.String`: the host name of logs and spans, where an empty string sends none. `ServerName` remains as its older name
 - `ClientOptions.MaxBufferSize`, `MaxBufferBytes`, `MaxBatchBytes` and `RequestTimeout`
 - `Client.Metrics()`, `Client.ResetMetrics()`, `otelexport.Metrics()` and `otelexport.ResetMetrics()`
 
