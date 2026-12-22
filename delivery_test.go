@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
 	logtide "github.com/logtide-dev/logtide-sdk-go"
+	"github.com/logtide-dev/logtide-sdk-go/integrations/otelexport"
 )
 
 // ingest is a fake server that can refuse, hang and come back.
@@ -372,5 +375,34 @@ func TestDSNThatAlreadyEndsInTheEndpoint(t *testing.T) {
 	c.Flush(bg)
 	if len(s.paths) != 1 || s.paths[0] != "/api/v1/ingest" {
 		t.Errorf("%v", s.paths)
+	}
+}
+
+// A refused key is warned about once for logs and spans together.
+func TestUnauthorisedWarnedOncePerClient(t *testing.T) {
+	for range 2 {
+		var debug safeBuffer
+		s := &ingest{}
+		server := httptest.NewServer(s)
+		s.status(401)
+		spans := otelexport.New()
+		client, err := logtide.NewClient(logtide.ClientOptions{
+			DSN: strings.Replace(server.URL, "://", "://key@", 1), Service: "s", DebugWriter: &debug,
+			Integrations: func(d []logtide.Integration) []logtide.Integration { return append(d, spans) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(spans.Exporter()))
+		client.Info(bg, "x", nil)
+		client.Flush(bg)
+		_, span := tp.Tracer("t").Start(bg, "op")
+		span.End()
+		_ = tp.Shutdown(bg)
+		client.Close()
+		server.Close()
+		if n := strings.Count(debug.String(), "API key"); n != 1 {
+			t.Errorf("%d warnings: %s", n, debug.String())
+		}
 	}
 }

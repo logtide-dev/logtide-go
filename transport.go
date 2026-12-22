@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 
 	"github.com/logtide-dev/logtide-sdk-go/internal/delivery"
 	"github.com/logtide-dev/logtide-sdk-go/internal/httpclient"
@@ -66,7 +65,8 @@ func newHTTPTransport(dsn *DSN, opts ClientOptions) *HTTPTransport {
 	})
 	t := &HTTPTransport{stats: &delivery.Stats{}, debug: opts.DebugWriter}
 	ingestURL := dsn.IngestURL()
-	var warned sync.Once
+	// a new client says it again
+	delivery.ForgetRefusal(dsn.APIKey)
 
 	send := func(ctx context.Context, entries [][]byte) delivery.Result {
 		body := append([]byte(bodyStart), bytes.Join(entries, []byte(","))...)
@@ -80,9 +80,9 @@ func newHTTPTransport(dsn *DSN, opts ClientOptions) *HTTPTransport {
 		result := delivery.Status(resp.StatusCode, resp.Header)
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-			warned.Do(func() {
-				logDebug(t.debug, "the server refused the API key (status %d): entries are dropped", resp.StatusCode)
-			})
+			if delivery.FirstRefusal(dsn.APIKey) {
+				logDebug(t.debug, "the server refused the API key (status %d): what it refuses is dropped", resp.StatusCode)
+			}
 		case result.Outcome != delivery.Delivered:
 			logDebug(t.debug, "ingest error: status %d", resp.StatusCode)
 		}

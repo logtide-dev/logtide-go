@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -504,7 +505,7 @@ func TestEverythingRefused(t *testing.T) {
 		add(q, 0, 1000)
 		q.Flush(context.Background())
 		// 1 + 2*64 for each of the first two, one for each of the other eight
-		if s.requests() != 2*129+8 || stats.Snapshot().Dropped != 1000 {
+		if s.requests() != 2*129+8 || s.requests() >= 300 || stats.Snapshot().Dropped != 1000 {
 			t.Errorf("%d requests, %+v", s.requests(), stats.Snapshot())
 		}
 		add(q, 1000, 3000)
@@ -567,6 +568,79 @@ func TestFlushWaitsForWhatIsQueuedBehind(t *testing.T) {
 		add(q, 100, 150)
 		if !q.Flush(context.Background()) || len(s.received()) != 150 {
 			t.Errorf("received %d", len(s.received()))
+		}
+	})
+}
+
+// Only batches of ten entries or more count towards the two in a row.
+func TestSmallRefusalsDoNotCount(t *testing.T) {
+	for size, searched := range map[int]bool{1: true, 9: true, 10: false} {
+		run(t, defaults(), func(t *testing.T, s *server, q *delivery.Queue[int], stats *delivery.Stats) {
+			s.set(always(delivery.Refused))
+			for i := range 2 {
+				add(q, i*size, (i+1)*size)
+				q.Flush(context.Background())
+			}
+			s.set(func(_ context.Context, batch []int) delivery.Result {
+				if slices.Contains(batch, 1050) {
+					return delivery.Result{Outcome: delivery.Refused}
+				}
+				return delivery.Result{}
+			})
+			add(q, 1000, 1100)
+			q.Flush(context.Background())
+			want := int64(0)
+			if searched {
+				want = 99
+			}
+			if got := stats.Snapshot().Sent; got != want {
+				t.Errorf("after two refused batches of %d: sent %d, want %d", size, got, want)
+			}
+		})
+	}
+}
+
+// T19: a request that ignores its context and never returns is given up on by
+// the clock.
+func TestRequestThatNeverSettles(t *testing.T) {
+	run(t, defaults(), func(t *testing.T, s *server, q *delivery.Queue[int], stats *delivery.Stats) {
+		release := make(chan struct{})
+		defer close(release)
+		var stuck atomic.Bool
+		stuck.Store(true)
+		s.set(func(context.Context, []int) delivery.Result {
+			if stuck.Swap(false) {
+				<-release
+			}
+			return delivery.Result{}
+		})
+		add(q, 0, 100)
+		time.Sleep(time.Second)
+		add(q, 100, 200)
+		time.Sleep(time.Minute)
+		if !slices.Equal(s.received(), sequence(0, 200)) {
+			t.Errorf("received %d, %+v", len(s.received()), stats.Snapshot())
+		}
+		if got := stats.Snapshot(); got.Sent != 200 || got.Errors != 1 || got.Retries != 1 {
+			t.Errorf("%+v", got)
+		}
+	})
+}
+
+func TestCloseDoesNotWaitForAStuckRequest(t *testing.T) {
+	run(t, defaults(), func(t *testing.T, s *server, q *delivery.Queue[int], stats *delivery.Stats) {
+		release := make(chan struct{})
+		defer close(release)
+		s.set(func(context.Context, []int) delivery.Result {
+			<-release
+			return delivery.Result{}
+		})
+		add(q, 0, 100)
+		time.Sleep(time.Second)
+		started := time.Now()
+		q.Close(context.Background())
+		if time.Since(started) > 12*time.Second || stats.Snapshot().Dropped != 100 {
+			t.Errorf("close took %v, %+v", time.Since(started), stats.Snapshot())
 		}
 	})
 }

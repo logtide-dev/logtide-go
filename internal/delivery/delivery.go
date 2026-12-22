@@ -37,6 +37,11 @@ const (
 	maxRequest    = 1000 // entries in one request
 	maxSplits     = 64   // of one refused batch
 	maxRetryAfter = 5 * time.Minute
+	// smallestCounted is the size under which a batch refused in full does not
+	// count towards giving up the search.
+	smallestCounted = 10
+	// stuckMargin is how long past its timeout a request is waited for.
+	stuckMargin = 5 * time.Second
 )
 
 // Config of a Queue. Zero limits are not defaulted: the caller sets them all.
@@ -102,6 +107,7 @@ type group[T any] struct {
 
 // origin follows a refused batch through the pieces it is cut into.
 type origin struct {
+	size     int // of the batch as it was first refused
 	splits   int // left
 	pieces   int // not dealt with yet
 	accepted bool
@@ -306,21 +312,40 @@ func (q *Queue[T]) work() {
 	}
 }
 
-func (q *Queue[T]) send(g *group[T]) (result Result) {
+func (q *Queue[T]) send(g *group[T]) Result {
 	batch := make([]T, len(g.items))
 	for i, it := range g.items {
 		batch[i] = it.value
 	}
 	ctx, cancel := context.WithTimeout(q.ctx, q.config.Timeout)
 	defer cancel()
-	defer func() {
-		// a panic of a custom http transport must not take the application down
-		if r := recover(); r != nil {
-			q.config.Logf("send panicked: %v", r)
-			result = Result{Outcome: Rejected}
-		}
+
+	// Send should return when ctx is done, but a transport may not listen: one
+	// request that never returns must not stop delivery for good.
+	answer := make(chan Result, 1)
+	go func() {
+		defer func() {
+			// a panic of a custom http transport must not take the application down
+			if r := recover(); r != nil {
+				q.config.Logf("send panicked: %v", r)
+				answer <- Result{Outcome: Rejected}
+			}
+		}()
+		answer <- q.config.Send(ctx, batch)
 	}()
-	return q.config.Send(ctx, batch)
+
+	overdue := time.NewTimer(q.config.Timeout + stuckMargin)
+	defer overdue.Stop()
+	select {
+	case result := <-answer:
+		return result
+	case <-overdue.C:
+		q.config.Logf("a request did not return after %v: giving up on it", q.config.Timeout+stuckMargin)
+	case <-q.ctx.Done():
+		// closed: nobody waits for the answer
+	}
+	// a late answer stays in the channel, unread
+	return Result{Outcome: Retry}
 }
 
 // settle files what was sent according to the outcome. It needs q.mu.
@@ -415,7 +440,7 @@ func (q *Queue[T]) split(g *group[T]) {
 		return
 	}
 	if g.origin == nil {
-		g.origin = &origin{splits: maxSplits, pieces: 1}
+		g.origin = &origin{size: len(g.items), splits: maxSplits, pieces: 1}
 	}
 	if len(g.items) == 1 || g.origin.splits == 0 {
 		q.config.Logf("the server refused %d entries", len(g.items))
@@ -444,7 +469,7 @@ func (q *Queue[T]) abandon(g *group[T]) {
 // resolve marks one piece of a refused batch as dealt with.
 func (q *Queue[T]) resolve(o *origin) {
 	o.pieces--
-	if o.pieces > 0 || o.accepted || o.lost {
+	if o.pieces > 0 || o.accepted || o.lost || o.size < smallestCounted {
 		return
 	}
 	if q.refused++; q.refused == 2 {

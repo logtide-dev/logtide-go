@@ -115,17 +115,14 @@ func newOTLPExporter(endpoint, apiKey string, limits logtide.ClientOptions) (sdk
 			writeDebug(limits.DebugWriter, format, args...)
 		}
 	}
-	warned := false
 	send := func(ctx context.Context, spans []sdktrace.ReadOnlySpan) delivery.Result {
 		a := &answer{}
 		err := inner.ExportSpans(context.WithValue(ctx, answerKey{}, a), spans)
 		switch {
 		case a.status != 0:
 			result := delivery.Status(a.status, a.header)
-			if (a.status == http.StatusUnauthorized || a.status == http.StatusForbidden) && !warned {
-				// send is only ever called by one goroutine
-				warned = true
-				logf("the server refused the API key (status %d): spans are dropped", a.status)
+			if (a.status == http.StatusUnauthorized || a.status == http.StatusForbidden) && delivery.FirstRefusal(apiKey) {
+				logf("the server refused the API key (status %d): what it refuses is dropped", a.status)
 			}
 			return result
 		case err == nil:

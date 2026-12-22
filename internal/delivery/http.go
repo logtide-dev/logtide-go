@@ -3,8 +3,22 @@ package delivery
 import (
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
+
+// warned holds the API keys already warned about.
+var warned sync.Map
+
+// FirstRefusal reports whether the refusal of key still has to be warned about:
+// once for the logs and the spans of a client together.
+func FirstRefusal(key string) bool {
+	_, seen := warned.LoadOrStore(key, true)
+	return !seen
+}
+
+// ForgetRefusal lets the next refusal of key be warned about again.
+func ForgetRefusal(key string) { warned.Delete(key) }
 
 // Status reads an HTTP answer: what to do with the batch that got it.
 func Status(code int, header http.Header) Result {

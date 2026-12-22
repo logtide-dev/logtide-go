@@ -14,6 +14,7 @@ A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
 
 - the backlog was sent in one request, and entries were dropped while the circuit breaker was open or after three retries. They are now kept in a bounded buffer, sent in order and in requests of at most 1000 entries and 5 MiB
 - a `400` or `413` dropped the whole batch and counted against the circuit breaker. The batch is now split, and only the entry at fault is dropped. A server that refuses everything costs one request per batch after the first two
+- a custom HTTP transport that ignores cancellation could stop delivery for good: a request is now given up on 5 seconds past its timeout
 - one entry that could not be serialised lost the batch, and a panicking `MarshalJSON` crashed the process
 - `Client.Flush` held a lock that could make capture wait behind `Close`
 - spans were lost when an outage outlasted the queue or the retries of the OpenTelemetry exporter
