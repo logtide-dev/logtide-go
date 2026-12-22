@@ -51,8 +51,6 @@ type HTTPTransport struct {
 const (
 	bodyStart = `{"logs":[`
 	bodyEnd   = `]}`
-	// gzipOver is the size over which a request body is compressed.
-	gzipOver = 1 << 20
 )
 
 // newHTTPTransport constructs an HTTPTransport from the resolved DSN and options.
@@ -71,7 +69,9 @@ func newHTTPTransport(dsn *DSN, opts ClientOptions) *HTTPTransport {
 	send := func(ctx context.Context, entries [][]byte) delivery.Result {
 		body := append([]byte(bodyStart), bytes.Join(entries, []byte(","))...)
 		body = append(body, bodyEnd...)
-		resp, err := hc.Post(ctx, ingestURL, body, len(body) > gzipOver)
+		// never compressed: the log route does not inflate a body. MaxBatchBytes
+		// keeps it under what the server accepts.
+		resp, err := hc.Post(ctx, ingestURL, body)
 		if err != nil {
 			logDebug(t.debug, "send failed: %v", err)
 			return delivery.Result{Outcome: delivery.Retry}

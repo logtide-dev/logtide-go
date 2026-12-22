@@ -1,7 +1,6 @@
 package logtide_test
 
 import (
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -26,25 +25,22 @@ type ingest struct {
 	logs     []map[string]any
 	requests int
 	bodies   []int
-	gzipped  int
+	compressed int
 	paths    []string
 	hang     chan struct{}
 }
 
 func (s *ingest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var reader io.Reader = r.Body
-	if r.Header.Get("Content-Encoding") == "gzip" {
-		zr, err := gzip.NewReader(r.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusTeapot)
-			return
-		}
-		reader = zr
+	// the log route does not inflate: a compressed batch is refused whole
+	if r.Header.Get("Content-Encoding") != "" {
 		s.mu.Lock()
-		s.gzipped++
+		s.requests++
+		s.compressed++
 		s.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
-	data, _ := io.ReadAll(reader)
+	data, _ := io.ReadAll(r.Body)
 	var body struct {
 		Logs []map[string]any `json:"logs"`
 	}
@@ -351,21 +347,31 @@ func TestHugeEntryIsTrimmed(t *testing.T) {
 	}
 }
 
+// Batches over 1 MiB go as they are, and one over maxBatchBytes is split.
 func TestRequestSizes(t *testing.T) {
-	c, s := connect(t, func(o *logtide.ClientOptions) { o.BatchSize = 5000; o.FlushInterval = time.Hour })
+	c, s := connect(t, func(o *logtide.ClientOptions) { o.BatchSize = 1000; o.FlushInterval = time.Hour })
 	for range 2500 {
 		c.Info(bg, strings.Repeat("m", 3000), nil)
 	}
-	if !c.Flush(bg) || len(s.messages()) != 2500 {
-		t.Fatalf("received %d", len(s.messages()))
+	for range 100 {
+		c.Info(bg, strings.Repeat("M", 90<<10), nil)
 	}
-	for _, size := range s.bodies {
-		if size > 5<<20 {
-			t.Errorf("body of %d bytes", size)
+	if !c.Flush(bg) || len(s.messages()) != 2600 {
+		t.Fatalf("received %d, %+v", len(s.messages()), c.Metrics())
+	}
+	over := 0
+	s.set(func() {
+		for _, size := range s.bodies {
+			if size > 5<<20 {
+				t.Errorf("body of %d bytes", size)
+			}
+			if size > 1<<20 {
+				over++
+			}
 		}
-	}
-	if s.gzipped == 0 || s.requests < 3 {
-		t.Errorf("%d gzipped of %d requests", s.gzipped, s.requests)
+	})
+	if over == 0 || s.compressed != 0 || c.Metrics().LogsDropped != 0 {
+		t.Errorf("%d bodies over 1 MiB, %d compressed, %+v", over, s.compressed, c.Metrics())
 	}
 }
 

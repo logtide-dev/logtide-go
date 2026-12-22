@@ -4,7 +4,6 @@ package httpclient
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -83,28 +82,15 @@ func New(apiKey string, opts Options) *Client {
 	}
 }
 
-// Post sends a JSON body to url, gzipped when compress is set, and returns the
-// raw response. The caller is responsible for closing resp.Body.
-func (c *Client) Post(ctx context.Context, url string, body []byte, compress bool) (*http.Response, error) {
-	if compress {
-		var zipped bytes.Buffer
-		w := gzip.NewWriter(&zipped)
-		if _, err := w.Write(body); err == nil && w.Close() == nil {
-			body = zipped.Bytes()
-		} else {
-			compress = false
-		}
-	}
-
+// Post sends a JSON body to url and returns the raw response. The caller is
+// responsible for closing resp.Body.
+func (c *Client) Post(ctx context.Context, url string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("httpclient: create request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if compress {
-		req.Header.Set("Content-Encoding", "gzip")
-	}
 	req.Header.Set("X-API-Key", c.apiKey)
 	req.Header.Set("User-Agent", "logtide-sdk-go/"+c.version)
 
