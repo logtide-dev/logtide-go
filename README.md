@@ -22,6 +22,7 @@
 - **Leveled logging** — Debug, Info, Warn, Error, Critical, CaptureError
 - **Hub / Scope model** — per-request context isolation with breadcrumbs, tags, and user metadata
 - **Automatic batching** — configurable batch size and flush interval
+- **Delivery through outages**: logs and spans are kept, in order and within limits, until the server is back
 - **Retry with backoff** — exponential backoff with jitter
 - **Circuit breaker** — prevents cascading failures
 - **OpenTelemetry** — trace/span IDs extracted automatically; span and metric exporters included
@@ -109,14 +110,18 @@ opts.Service                = "my-service"       // required
 opts.Release                = "v1.2.3"
 opts.Environment            = "production"
 opts.Tags                   = map[string]string{"region": "eu-west-1"}
-opts.BatchSize              = 100                // entries per HTTP batch
+opts.BatchSize              = 100                // entries per request, at most 1000
 opts.FlushInterval          = 5 * time.Second
 opts.FlushTimeout           = 10 * time.Second
-opts.MaxRetries             = 3
+opts.MaxBufferSize          = 20000              // entries kept while they cannot be sent
+opts.MaxBufferBytes         = 16 << 20
+opts.MaxBatchBytes          = 5 << 20            // per request
+opts.RequestTimeout         = 30 * time.Second
+opts.MaxRetries             = 30                 // about five minutes of outage
 opts.RetryMinBackoff        = 1 * time.Second
-opts.RetryMaxBackoff        = 60 * time.Second
-opts.CircuitBreakerThreshold = 5               // consecutive failures before open
-opts.CircuitBreakerTimeout  = 30 * time.Second
+opts.RetryMaxBackoff        = 10 * time.Second
+opts.CircuitBreakerThreshold = 5               // consecutive failures before open, negative disables
+opts.CircuitBreakerTimeout  = 10 * time.Second
 opts.AttachStacktrace       = logtide.Bool(true)
 ```
 
@@ -463,7 +468,35 @@ Pass `&logtideslog.Options{Level: slog.LevelDebug}` to change the minimum level
 
 ---
 
+## Delivery
+
+Capture never waits for the network. One goroutine sends the entries, oldest
+first, one request at a time.
+
+- While the server is unreachable, or answers `408`, `429` or `5xx`, entries are
+  kept and sent again after a growing pause (`Retry-After` is honoured). Past
+  `MaxBufferSize` or `MaxBufferBytes` the oldest are dropped.
+- A batch refused with `400` or `413` is split until the entry at fault is found,
+  and only that one is dropped. `401`, `403` and other `4xx` drop the batch.
+- A value that cannot be serialised is replaced, and an entry over 100 KiB has
+  its largest metadata values trimmed (`_truncated`).
+- Delivery is at least once: a request given up on may have been stored.
+
+`client.Metrics()` reports what was sent, dropped and retried for logs, and
+`otelexport.Metrics()` for spans.
+
+Spans exported by `otelexport` follow the same rules. `tp.ForceFlush` returns an
+error while the server is not answering: the spans stay buffered and are sent
+later, or by `tp.Shutdown`.
+
+---
+
 ## Flush & shutdown
+
+Go has no exit hook: entries still buffered when the process ends are lost, so
+`defer` the flush function, `client.Close()` and `tp.Shutdown`. This matters most
+for command line tools and short-lived jobs, and `os.Exit` or `log.Fatal` skip
+deferred calls.
 
 ```go
 // Flush with deadline

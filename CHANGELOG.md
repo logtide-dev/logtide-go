@@ -7,7 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.2.0] - 2026-12-21
 
+### Fixed: delivery after a server outage
+
+A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
+13 901. Both now lose none.
+
+- the backlog was sent in one request, and entries were dropped while the circuit breaker was open or after three retries. They are now kept in a bounded buffer, sent in order and in requests of at most 1000 entries and 5 MiB
+- a `400` or `413` dropped the whole batch and counted against the circuit breaker. The batch is now split, and only the entry at fault is dropped
+- one entry that could not be serialised lost the batch, and a panicking `MarshalJSON` crashed the process
+- `Client.Flush` held a lock that could make capture wait behind `Close`
+- spans were lost when an outage outlasted the queue or the retries of the OpenTelemetry exporter
+- entries are serialised when they are captured, so changing a map afterwards cannot race with the send
+- a DSN that already ends in `/api/v1/ingest` no longer gets it twice
+
+### Changed
+
+- new defaults: `MaxRetries` 30 (was 3), `RetryMaxBackoff` 10 s (was 60 s), `CircuitBreakerTimeout` 10 s (was 30 s), `RequestTimeout` 30 s (was `FlushTimeout`)
+- a negative `CircuitBreakerThreshold` or `MaxRetries` disables it (zero still means the default)
+- `ErrCircuitOpen` is no longer returned: nothing is dropped because the breaker is open
+
 ### Added
+
+- `ClientOptions.MaxBufferSize`, `MaxBufferBytes`, `MaxBatchBytes` and `RequestTimeout`
+- `Client.Metrics()`, `Client.ResetMetrics()`, `otelexport.Metrics()` and `otelexport.ResetMetrics()`
 
 - `integrations/logtideai`: records calls to language models as OpenTelemetry spans with the `gen_ai.*` attributes, so LogTide shows them as conversations with tokens and cost
 - `logtideai.OpenAI(options)` and `logtideai.Anthropic(options)`: request middleware for the official `openai-go` and `anthropic-sdk-go` clients, streaming and tool runners included. The SDK does not depend on either client
