@@ -209,7 +209,9 @@ func toStructuredFrame(f Frame) structuredFrame {
 		Function: f.Function,
 		Line:     f.Lineno,
 	}
-	if f.Module != "" {
+	// the runtime's names are qualified already; one built by hand may not be
+	short := f.Module != "" && !strings.HasPrefix(f.Function, f.Module+".")
+	if short {
 		sf.Function = f.Module + "." + f.Function
 	}
 	if f.AbsPath != "" {
@@ -218,7 +220,10 @@ func toStructuredFrame(f Frame) structuredFrame {
 		sf.File = f.Filename
 	}
 
-	md := make(map[string]any, 3)
+	md := make(map[string]any, 4)
+	if short {
+		md["function"] = f.Function
+	}
 	if f.Module != "" {
 		md["module"] = f.Module
 	}
@@ -253,7 +258,9 @@ func fromStructuredFrame(sf structuredFrame) Frame {
 	f := Frame{Lineno: sf.Line, Function: sf.Function}
 	if m, ok := sf.Metadata["module"].(string); ok && m != "" {
 		f.Module = m
-		f.Function = strings.TrimPrefix(sf.Function, m+".")
+	}
+	if short, ok := sf.Metadata["function"].(string); ok && short != "" {
+		f.Function = short
 	}
 	if fn, ok := sf.Metadata["filename"].(string); ok && fn != "" {
 		f.Filename = fn

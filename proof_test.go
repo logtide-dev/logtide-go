@@ -354,3 +354,76 @@ func TestCauseThatLoops(t *testing.T) {
 		t.Errorf("%d causes", len(got.Errors))
 	}
 }
+
+type shop struct{}
+
+//go:noinline
+func (shop) value(fn func()) { fn() }
+
+//go:noinline
+func (*shop) pointer(fn func()) { fn() }
+
+// A function is named once, as Go prints it, and its package is the package.
+func TestFunctionNamesAreQualifiedOnce(t *testing.T) {
+	var got *logtide.LogEntry
+	client, err := logtide.NewClient(logtide.ClientOptions{
+		Service: "s", Transport: logtide.NoopTransport{},
+		BeforeSend: func(e *logtide.LogEntry, _ *logtide.EventHint) *logtide.LogEntry { got = e; return e },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	(shop{}).value(func() {
+		new(shop).pointer(func() {
+			func() {
+				pcs := make([]uintptr, 32)
+				frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+				for {
+					f, more := frames.Next()
+					if strings.HasPrefix(f.Function, "github.com/logtide-dev/logtide-sdk-go_test.") {
+						names = append(names, f.Function)
+					}
+					if !more {
+						break
+					}
+				}
+				client.CaptureError(context.Background(), errors.New("x"), nil)
+			}()
+		})
+	})
+	sent := exceptionOf(t, *got).Stacktrace
+	var functions []string
+	for _, f := range sent {
+		functions = append(functions, f.Function)
+	}
+	if len(names) < 6 || len(functions) < len(names) || strings.Join(functions[:len(names)], "\n") != strings.Join(names, "\n") {
+		t.Errorf("sent:\n%s\nwant:\n%s", strings.Join(functions, "\n"), strings.Join(names, "\n"))
+	}
+	for _, f := range got.Errors[0].Stacktrace.Frames {
+		if strings.HasPrefix(f.Function, "github.com/logtide-dev/logtide-sdk-go_test.") && f.Module != "github.com/logtide-dev/logtide-sdk-go_test" {
+			t.Errorf("module of %s: %s", f.Function, f.Module)
+		}
+	}
+}
+
+// Read back, a frame is what it was, whether its name was full or short; a
+// frame built by hand with a short name is still sent qualified.
+func TestFunctionNameRoundTrip(t *testing.T) {
+	for function, sent := range map[string]string{
+		"gopkg.in/yaml.v3.(*Decoder).Decode": "gopkg.in/yaml.v3.(*Decoder).Decode",
+		"Decode":                             "gopkg.in/yaml.v3.Decode",
+	} {
+		e := logtide.LogEntry{Errors: []logtide.Exception{{Type: "t", Value: "v", Stacktrace: &logtide.Stacktrace{
+			Frames: []logtide.Frame{{Function: function, Module: "gopkg.in/yaml.v3"}},
+		}}}}
+		if got := exceptionOf(t, e).Stacktrace[0].Function; got != sent {
+			t.Errorf("%s sent as %s", function, got)
+		}
+		data, _ := json.Marshal(e)
+		var back logtide.LogEntry
+		if err := json.Unmarshal(data, &back); err != nil || back.Errors[0].Stacktrace.Frames[0].Function != function {
+			t.Errorf("%s read back as %+v %v", function, back.Errors, err)
+		}
+	}
+}

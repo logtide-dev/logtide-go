@@ -171,15 +171,20 @@ func isInApp(fn, file string) bool {
 		!strings.Contains(file, "go/pkg/mod/")
 }
 
+// moduleFromFunc returns the package of a function as the runtime names it:
+// "github.com/org/pkg.(*T).Method.func1" is in "github.com/org/pkg".
 func moduleFromFunc(fn string) string {
-	// "github.com/org/pkg.FuncName" → "github.com/org/pkg"
-	if idx := strings.LastIndex(fn, "."); idx > 0 {
-		pkg := fn[:idx]
-		// strip method receiver: "(*Foo)" prefix
-		if paren := strings.LastIndex(pkg, "("); paren > 0 {
-			pkg = pkg[:paren-1]
-		}
-		return pkg
+	// the type arguments of a generic function have slashes and dots of their own
+	name, _, _ := strings.Cut(fn, "[")
+	start := strings.LastIndex(name, "/") + 1
+	first, rest, ok := strings.Cut(name[start:], ".")
+	if !ok {
+		return fn
 	}
-	return fn
+	end := start + len(first)
+	// gopkg.in puts a version after a dot: "gopkg.in/yaml.v3.Marshal"
+	if version, _, more := strings.Cut(rest, "."); more && strings.HasPrefix(name, "gopkg.in/") && strings.HasPrefix(version, "v") {
+		end += 1 + len(version)
+	}
+	return name[:end]
 }

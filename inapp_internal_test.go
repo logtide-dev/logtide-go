@@ -30,3 +30,22 @@ func TestIsStandardLibrary(t *testing.T) {
 		t.Error("the standard library is marked in app")
 	}
 }
+
+func TestModuleFromFunc(t *testing.T) {
+	for fn, want := range map[string]string{
+		"main.main":                          "main",
+		"main.main.func1":                    "main",
+		"shop/api.Handle.func2.1":            "shop/api",
+		"github.com/a/b.T.Value":             "github.com/a/b",
+		"github.com/a/b.(*T).Pointer.func1":  "github.com/a/b",
+		"github.com/a/b.Map[go.shape.int]":   "github.com/a/b",
+		"github.com/a/b.(*T[x/y.Z]).M":       "github.com/a/b",
+		"gopkg.in/yaml.v3.(*Decoder).Decode": "gopkg.in/yaml.v3",
+		"gopkg.in/yaml%2ev3.Marshal":         "gopkg.in/yaml%2ev3",
+		"github.com/a/b.glob..func1":         "github.com/a/b",
+	} {
+		if got := moduleFromFunc(fn); got != want {
+			t.Errorf("moduleFromFunc(%s) = %s, want %s", fn, got, want)
+		}
+	}
+}
