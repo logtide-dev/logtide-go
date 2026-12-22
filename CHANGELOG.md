@@ -21,6 +21,15 @@ A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
 - entries are serialised when they are captured, so changing a map afterwards cannot race with the send
 - a DSN that already ends in `/api/v1/ingest` no longer gets it twice
 
+### Fixed: what reaches the server
+
+- an `error` in metadata was sent as `{}`: it now has its type, message and causes
+- integers beyond 2^53 lost precision and are now strings, `NaN` and infinities are strings instead of `[unreadable]`
+- the client of `Init` ignored the global scope (user, tags, breadcrumbs) when logging through its own methods or the `slog` handler
+- standard library frames of a stack trace were marked as part of the application
+- the host name was only sent as `metadata.server_name`: it is now the `hostname` field of the log and `host.name` on spans
+- the README showed `logtide.ConfigureScope` and `logtide.PushScope`, which do not exist
+
 ### Changed
 
 - new defaults: `MaxRetries` 30 (was 3), `RetryMaxBackoff` 10 s (was 60 s), `CircuitBreakerTimeout` 10 s (was 30 s), `RequestTimeout` 30 s (was `FlushTimeout`)

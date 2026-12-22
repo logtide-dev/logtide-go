@@ -153,28 +153,37 @@ if err := doSomething(); err != nil {
 The Hub/Scope model lets you attach contextual data (tags, breadcrumbs, user info, trace context) to all log entries within a logical unit of work.
 
 ```go
-// Configure the global scope
-logtide.ConfigureScope(func(s *logtide.Scope) {
+// The global scope applies to every entry of the client created by Init, from
+// the package functions and from the client itself
+logtide.CurrentHub().ConfigureScope(func(s *logtide.Scope) {
     s.SetTag("region", "eu-west-1")
     s.SetUser(logtide.User{ID: "u123", Email: "alice@example.com"})
 })
 
-// Per-request isolation via PushScope / PopScope
-logtide.PushScope()
-defer logtide.PopScope()
+// A unit of work of its own: a copy of the hub, carried by the context
+hub := logtide.CurrentHub().Clone()
+ctx = logtide.SetHubOnContext(ctx, hub)
 
-logtide.ConfigureScope(func(s *logtide.Scope) {
+hub.ConfigureScope(func(s *logtide.Scope) {
     s.SetTag("request_id", requestID)
     s.AddBreadcrumb(&logtide.Breadcrumb{
         Category: "auth",
         Message:  "user authenticated",
         Level:    logtide.LevelInfo,
-        Timestamp: time.Now(),
     }, nil)
 })
 
 logtide.Info(ctx, "processing order", nil) // includes request_id tag + breadcrumb
 ```
+
+A client you create yourself with `NewClient` has no global scope: pass one with
+`logtide.WithScope(ctx, scope)` or a hub with `logtide.SetHubOnContext`.
+
+In metadata, an `error` is recorded with its type, message and causes, integers
+beyond 2^53 as strings, and `NaN` and infinities as the strings `"NaN"`,
+`"Infinity"` and `"-Infinity"`. Fields inside your own structs follow the rules
+of `encoding/json`. Every entry carries the host name (`ServerName`, by default
+the system's), and spans have it as `host.name`.
 
 ---
 
