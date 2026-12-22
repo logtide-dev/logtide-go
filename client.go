@@ -59,7 +59,19 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.FlushTimeout <= 0 {
 		opts.FlushTimeout = defaults.FlushTimeout
 	}
-	if opts.MaxRetries <= 0 {
+	if opts.MaxBufferSize <= 0 {
+		opts.MaxBufferSize = defaults.MaxBufferSize
+	}
+	if opts.MaxBufferBytes <= 0 {
+		opts.MaxBufferBytes = defaults.MaxBufferBytes
+	}
+	if opts.MaxBatchBytes <= 0 {
+		opts.MaxBatchBytes = defaults.MaxBatchBytes
+	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = defaults.RequestTimeout
+	}
+	if opts.MaxRetries == 0 {
 		opts.MaxRetries = defaults.MaxRetries
 	}
 	if opts.RetryMinBackoff <= 0 {
@@ -68,7 +80,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.RetryMaxBackoff <= 0 {
 		opts.RetryMaxBackoff = defaults.RetryMaxBackoff
 	}
-	if opts.CircuitBreakerThreshold <= 0 {
+	if opts.CircuitBreakerThreshold == 0 {
 		opts.CircuitBreakerThreshold = defaults.CircuitBreakerThreshold
 	}
 	if opts.CircuitBreakerTimeout <= 0 {
@@ -206,6 +218,7 @@ func (c *Client) CaptureEntry(ctx context.Context, entry *LogEntry) EventID {
 	closed := c.closed
 	c.mu.RUnlock()
 	if closed {
+		c.countDropped()
 		return ""
 	}
 	if entry.Level == "" {
@@ -224,15 +237,16 @@ func ExceptionsFromError(err error) []Exception {
 	return extractExceptions(err, true)
 }
 
-// Flush blocks until all buffered entries are delivered or ctx is cancelled.
-// Returns true if all entries were flushed before ctx expired.
+// Flush sends what is buffered and waits for it, until ctx is done or, without a
+// deadline, for FlushTimeout. It returns early when the server cannot be
+// reached: the entries stay buffered. Returns true if all were accepted.
 func (c *Client) Flush(ctx context.Context) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	// no lock: a flush waits for the network, and capture must not wait for it
 	return c.transport.Flush(ctx)
 }
 
-// Close flushes pending entries and shuts down the transport.
+// Close flushes pending entries, for up to FlushTimeout, and shuts down the
+// transport. What could not be sent is dropped and counted.
 // After Close(), log-level methods silently drop entries and return "".
 func (c *Client) Close() {
 	c.mu.Lock()
@@ -253,6 +267,7 @@ func (c *Client) log(ctx context.Context, level Level, message string, metadata 
 	closed := c.closed
 	c.mu.RUnlock()
 	if closed {
+		c.countDropped()
 		return ""
 	}
 
