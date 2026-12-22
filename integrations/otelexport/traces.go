@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -159,6 +160,7 @@ func (e *Exporter) mergeResource(in *resource.Resource, o logtide.ClientOptions)
 	add("service.name", o.Service)
 	add("service.version", o.Release)
 	add("deployment.environment", o.Environment)
+	add("host.name", hostName(o.ServerName))
 	schema := ""
 	if in != nil {
 		schema = in.SchemaURL()
@@ -177,6 +179,19 @@ func (closer) ForceFlush(context.Context) error                { return nil }
 func (closer) Shutdown(context.Context) error {
 	closing.Run()
 	return nil
+}
+
+// hostName is the host.name of the spans: the client's ServerName, else the
+// system's.
+func hostName(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // TracingOptions configures ConfigureTracing.
@@ -293,6 +308,16 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 	}
 	if opts.Environment != "" {
 		attrs = append(attrs, attribute.String("deployment.environment", opts.Environment))
+	}
+	serverName := ""
+	if c := logtide.CurrentHub().Client(); c != nil {
+		serverName = c.Options().ServerName
+	}
+	// a host.name the environment already gives the resource is kept
+	if _, set := resource.Default().Set().Value("host.name"); !set {
+		if host := hostName(serverName); host != "" {
+			attrs = append(attrs, attribute.String("host.name", host))
+		}
 	}
 	res, err := resource.Merge(resource.Default(), resource.NewSchemaless(attrs...))
 	if err != nil {
