@@ -1,32 +1,21 @@
 package logtide
 
 import (
-	"encoding/json"
-	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"unicode/utf8"
+
+	"github.com/logtide-dev/logtide-sdk-go/internal/jsonsafe"
 )
 
 // maxEntryBytes is the size over which an entry has its metadata trimmed.
 const maxEntryBytes = 100 << 10
 
-// marshalSafe is json.Marshal with the panics of custom marshallers as errors.
-func marshalSafe(v any) (data []byte, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("logtide: serialise: %v", r)
-		}
-	}()
-	return json.Marshal(v)
-}
-
 // encodeEntry serialises one entry on its own, so that a value that cannot be
 // serialised costs nothing but itself.
 func encodeEntry(entry *LogEntry) ([]byte, error) {
 	e := *entry
-	data, err := marshalSafe(e)
+	data, err := jsonsafe.Marshal(e)
 	if err != nil {
 		e.Metadata = cleanMap(e.Metadata)
 		e.Breadcrumbs = slices.Clone(e.Breadcrumbs)
@@ -37,10 +26,10 @@ func encodeEntry(entry *LogEntry) ([]byte, error) {
 				e.Breadcrumbs[i] = &crumb
 			}
 		}
-		data, err = marshalSafe(e)
+		data, err = jsonsafe.Marshal(e)
 	}
 	if err == nil && len(data) > maxEntryBytes {
-		data, err = marshalSafe(trimEntry(e, len(data)))
+		data, err = jsonsafe.Marshal(trimEntry(e, len(data)))
 	}
 	return data, err
 }
@@ -49,41 +38,7 @@ func cleanMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
-	out, _ := clean(m, map[uintptr]bool{}, 0).(map[string]any)
-	return out
-}
-
-// clean replaces what cannot be serialised, however deep in maps and slices.
-func clean(v any, open map[uintptr]bool, depth int) any {
-	switch v.(type) {
-	case map[string]any, []any:
-		at := reflect.ValueOf(v).Pointer()
-		if open[at] {
-			return "[circular]"
-		}
-		if depth > 20 {
-			return "[unreadable]"
-		}
-		open[at] = true
-		defer delete(open, at)
-	default:
-		if _, err := marshalSafe(v); err != nil {
-			return "[unreadable]"
-		}
-		return v
-	}
-	if m, ok := v.(map[string]any); ok {
-		out := make(map[string]any, len(m))
-		for key, value := range m {
-			out[key] = clean(value, open, depth+1)
-		}
-		return out
-	}
-	list := v.([]any)
-	out := make([]any, len(list))
-	for i, value := range list {
-		out[i] = clean(value, open, depth+1)
-	}
+	out, _ := jsonsafe.Clean(m).(map[string]any)
 	return out
 }
 
@@ -98,7 +53,7 @@ func trimEntry(e LogEntry, size int) LogEntry {
 	}
 	sizes := map[string]int{}
 	for key, value := range e.Metadata {
-		data, _ := marshalSafe(value)
+		data, _ := jsonsafe.Marshal(value)
 		sizes[key] = len(data)
 	}
 	keys := slices.SortedFunc(maps.Keys(sizes), func(a, b string) int { return sizes[b] - sizes[a] })
@@ -110,7 +65,7 @@ func trimEntry(e LogEntry, size int) LogEntry {
 		excess -= sizes[key] - len(marker) - 2
 	}
 	if excess > 0 && len(e.Breadcrumbs) > 0 {
-		data, _ := marshalSafe(e.Breadcrumbs)
+		data, _ := jsonsafe.Marshal(e.Breadcrumbs)
 		e.Breadcrumbs, excess = nil, excess-len(data)
 	}
 	if excess > 0 && len(e.Message) > 1<<10 {

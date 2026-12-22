@@ -119,6 +119,8 @@ func anthropicPart(block map[string]any) []Part {
 			response = anthropicParts(response)
 		}
 		return []Part{{Type: "tool_call_response", ID: str(block, "tool_use_id"), Response: response}}
+	case "resource":
+		return []Part{embedded(block)}
 	case "image", "document":
 		return []Part{file(kind, object(block["source"]))}
 	default:

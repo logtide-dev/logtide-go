@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/logtide-dev/logtide-sdk-go/internal/jsonsafe"
 )
 
 // Message is one message of a conversation.
@@ -113,6 +115,18 @@ func scrub(v any, inFile, inData bool) any {
 		out := make(map[string]any, len(v))
 		typed := v["media_type"] != nil || v["mime_type"] != nil || v["mimeType"] != nil
 		kind := str(v, "type")
+		if kind == "resource" {
+			// built here: a part of this type must not be reduced twice
+			part := embedded(v)
+			out := map[string]any{"type": part.Type}
+			if part.MIMEType != "" {
+				out["mime_type"] = part.MIMEType
+			}
+			if part.Size > 0 {
+				out["size"] = part.Size
+			}
+			return out
+		}
 		binary := typed || kind == "base64" || kind == "input_audio"
 		inFile = inFile || typed || fileTypes[kind]
 		for key, item := range v {
@@ -165,9 +179,45 @@ func encodeJSON(v any) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// usable replaces what in a caller's value cannot be serialised, so that it
+// costs only itself, and turns bytes into their size: they are a file.
+func usable(v any) any {
+	if v == nil {
+		return nil
+	}
+	return jsonsafe.CleanWith(v, func(v any) (any, bool) {
+		if b, ok := v.([]byte); ok {
+			return map[string]any{"type": "blob", "size": len(b)}, true
+		}
+		return nil, false
+	})
+}
+
+// embedded reduces an embedded resource of an MCP tool result to its type and
+// size: its address and its contents are a file.
+func embedded(block map[string]any) Part {
+	p := Part{Type: "resource", MIMEType: str(block, "mime_type")}
+	if n, ok := block["size"].(json.Number); ok {
+		size, _ := n.Int64()
+		p.Size = int(size)
+	}
+	for _, holder := range []map[string]any{block, object(block["resource"])} {
+		if mime := str(holder, "mimeType") + str(holder, "mime_type"); mime != "" {
+			p.MIMEType = mime
+		}
+		if text := str(holder, "text"); text != "" {
+			p.Size = len(text)
+		}
+		if blob := str(holder, "blob"); blob != "" {
+			p.Size = base64Size(blob)
+		}
+	}
+	return p
+}
+
 // generic turns typed values into plain JSON ones and scrubs them.
 func generic(v any) (any, bool) {
-	data, err := json.Marshal(v)
+	data, err := jsonsafe.Marshal(v)
 	if err != nil {
 		return nil, false
 	}
@@ -235,6 +285,7 @@ func blobs(parts []Part) []Part {
 		case "uri":
 			p.Content = ""
 		}
+		p.Arguments, p.Response = usable(p.Arguments), usable(p.Response)
 		out[i] = p
 	}
 	return out
@@ -300,7 +351,7 @@ func valueJSON(value any) string {
 	if value == nil {
 		return ""
 	}
-	v, ok := generic(value)
+	v, ok := generic(usable(value))
 	if !ok {
 		return ""
 	}

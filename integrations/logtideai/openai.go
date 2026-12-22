@@ -131,6 +131,8 @@ func openaiPart(block map[string]any) []Part {
 		return textParts(block["text"])
 	case "refusal":
 		return textParts(block["refusal"])
+	case "resource":
+		return []Part{embedded(block)}
 	case "image_url":
 		return []Part{urlPart("image", str(object(block["image_url"]), "url"))}
 	case "input_image":
