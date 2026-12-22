@@ -483,7 +483,9 @@ first, one request at a time.
   kept and sent again after a growing pause (`Retry-After` is honoured). Past
   `MaxBufferSize` or `MaxBufferBytes` the oldest are dropped.
 - A batch refused with `400` or `413` is split until the entry at fault is found,
-  and only that one is dropped. `401`, `403` and other `4xx` drop the batch.
+  and only that one is dropped. After two batches in a row are refused in full,
+  the next ones are tried once and dropped, until one is accepted. `401`, `403`
+  and other `4xx` drop the batch.
 - A value that cannot be serialised is replaced, and an entry over 100 KiB has
   its largest metadata values trimmed (`_truncated`).
 - Delivery is at least once: a request given up on may have been stored.

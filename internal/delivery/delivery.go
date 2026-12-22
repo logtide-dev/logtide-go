@@ -97,7 +97,15 @@ type item[T any] struct {
 type group[T any] struct {
 	items    []item[T]
 	attempts int
-	splits   *int // left to the batch it was cut from
+	origin   *origin // the refused batch it was cut from
+}
+
+// origin follows a refused batch through the pieces it is cut into.
+type origin struct {
+	splits   int // left
+	pieces   int // not dealt with yet
+	accepted bool
+	lost     bool // some entries went for another reason than a refusal
 }
 
 // Queue buffers entries and delivers them.
@@ -120,6 +128,9 @@ type Queue[T any] struct {
 	lost       uint64    // entries dropped, to tell a flush that it was not clean
 	full       bool      // already said so
 	closed     bool
+	// refused counts the batches refused in full since the last accepted
+	// one. From the second on, a refused batch is dropped without a search.
+	refused int
 
 	wake     chan struct{}
 	progress chan struct{} // closed and replaced whenever something happens
@@ -327,11 +338,16 @@ func (q *Queue[T]) settle(g *group[T], result Result, free bool) {
 		stats.sent.Add(int64(len(g.items)))
 		q.answered()
 		q.full = false
+		q.refused = 0
+		if g.origin != nil {
+			g.origin.accepted = true
+			q.resolve(g.origin)
+		}
 		if q.count == 0 {
 			q.forced = 0
 		}
 	case Rejected:
-		q.drop(len(g.items))
+		q.abandon(g)
 	case Refused:
 		// the server is there: not a failure for the breaker
 		q.answered()
@@ -343,7 +359,7 @@ func (q *Queue[T]) settle(g *group[T], result Result, free bool) {
 		}
 		if g.attempts > max(q.config.MaxRetries, 0) {
 			q.config.Logf("giving up on %d entries after %d attempts", len(g.items), g.attempts)
-			q.drop(len(g.items))
+			q.abandon(g)
 			return
 		}
 		stats.retries.Add(1)
@@ -393,21 +409,47 @@ func (q *Queue[T]) putBack(groups ...*group[T]) {
 }
 
 func (q *Queue[T]) split(g *group[T]) {
-	if g.splits == nil {
-		left := maxSplits
-		g.splits = &left
-	}
-	if len(g.items) == 1 || *g.splits == 0 {
-		q.config.Logf("the server refused %d entries", len(g.items))
+	if q.refused >= 2 {
+		// the server refuses whatever it gets: one request for each batch
 		q.drop(len(g.items))
 		return
 	}
-	*g.splits--
+	if g.origin == nil {
+		g.origin = &origin{splits: maxSplits, pieces: 1}
+	}
+	if len(g.items) == 1 || g.origin.splits == 0 {
+		q.config.Logf("the server refused %d entries", len(g.items))
+		q.drop(len(g.items))
+		q.resolve(g.origin)
+		return
+	}
+	g.origin.splits--
+	g.origin.pieces++
 	half := len(g.items) / 2
 	q.putBack(
-		&group[T]{items: g.items[:half:half], splits: g.splits},
-		&group[T]{items: g.items[half:], splits: g.splits},
+		&group[T]{items: g.items[:half:half], origin: g.origin},
+		&group[T]{items: g.items[half:], origin: g.origin},
 	)
+}
+
+// abandon drops a batch for another reason than a refusal.
+func (q *Queue[T]) abandon(g *group[T]) {
+	q.drop(len(g.items))
+	if g.origin != nil {
+		g.origin.lost = true
+		q.resolve(g.origin)
+	}
+}
+
+// resolve marks one piece of a refused batch as dealt with.
+func (q *Queue[T]) resolve(o *origin) {
+	o.pieces--
+	if o.pieces > 0 || o.accepted || o.lost {
+		return
+	}
+	if q.refused++; q.refused == 2 {
+		q.config.Logf("two batches in a row refused in full: dropping what the server refuses until it accepts a batch")
+	}
 }
 
 // oldest is the sequence number of the oldest entry not yet dealt with. It

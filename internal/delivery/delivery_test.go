@@ -3,6 +3,7 @@ package delivery_test
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -481,6 +482,91 @@ func TestPanickingSendDoesNotCrash(t *testing.T) {
 		q.Flush(context.Background())
 		if stats.Snapshot().Dropped != 5 {
 			t.Errorf("%+v", stats.Snapshot())
+		}
+	})
+}
+
+// T06 at the default batch size: two batches refused in full, then the rest are
+// tried once each, until the server accepts one again.
+func TestEverythingRefused(t *testing.T) {
+	c := defaults()
+	var warnings []string
+	var mu sync.Mutex
+	c.Logf = func(format string, _ ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(format, "in full") {
+			warnings = append(warnings, format)
+		}
+	}
+	run(t, c, func(t *testing.T, s *server, q *delivery.Queue[int], stats *delivery.Stats) {
+		s.set(always(delivery.Refused))
+		add(q, 0, 1000)
+		q.Flush(context.Background())
+		// 1 + 2*64 for each of the first two, one for each of the other eight
+		if s.requests() != 2*129+8 || stats.Snapshot().Dropped != 1000 {
+			t.Errorf("%d requests, %+v", s.requests(), stats.Snapshot())
+		}
+		add(q, 1000, 3000)
+		q.Flush(context.Background())
+		if s.requests() != 2*129+8+20 || stats.Snapshot().Dropped != 3000 {
+			t.Errorf("%d requests, %+v", s.requests(), stats.Snapshot())
+		}
+		mu.Lock()
+		if len(warnings) != 1 {
+			t.Errorf("%d warnings", len(warnings))
+		}
+		mu.Unlock()
+
+		// one batch accepted, and a bad entry is searched for again
+		s.set(nil)
+		add(q, 3000, 3100)
+		q.Flush(context.Background())
+		s.set(func(_ context.Context, batch []int) delivery.Result {
+			if slices.Contains(batch, 3150) {
+				return delivery.Result{Outcome: delivery.Refused}
+			}
+			return delivery.Result{}
+		})
+		add(q, 3100, 3200)
+		q.Flush(context.Background())
+		if got := stats.Snapshot(); got.Sent != 199 || got.Dropped != 3001 {
+			t.Errorf("%+v", got)
+		}
+	})
+}
+
+// Batches that lose only their bad entry never count as refused in full.
+func TestBadEntriesAmongGoodOnes(t *testing.T) {
+	run(t, defaults(), func(t *testing.T, s *server, q *delivery.Queue[int], stats *delivery.Stats) {
+		s.set(func(_ context.Context, batch []int) delivery.Result {
+			for _, v := range batch {
+				if v%100 == 7 {
+					return delivery.Result{Outcome: delivery.Refused}
+				}
+			}
+			return delivery.Result{}
+		})
+		add(q, 0, 500)
+		q.Flush(context.Background())
+		if got := stats.Snapshot(); got.Sent != 495 || got.Dropped != 5 {
+			t.Errorf("%+v", got)
+		}
+	})
+}
+
+// T18
+func TestFlushWaitsForWhatIsQueuedBehind(t *testing.T) {
+	run(t, defaults(), func(t *testing.T, s *server, q *delivery.Queue[int], _ *delivery.Stats) {
+		s.set(func(context.Context, []int) delivery.Result {
+			time.Sleep(time.Second)
+			return delivery.Result{}
+		})
+		add(q, 0, 100)
+		time.Sleep(time.Millisecond)
+		add(q, 100, 150)
+		if !q.Flush(context.Background()) || len(s.received()) != 150 {
+			t.Errorf("received %d", len(s.received()))
 		}
 	})
 }
