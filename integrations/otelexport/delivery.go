@@ -192,18 +192,18 @@ func (b *bufferedExporter) Shutdown(ctx context.Context) error {
 func spanSize(s sdktrace.ReadOnlySpan) int {
 	size := 120 + len(s.Name()) + len(s.Status().Description)
 	for _, kv := range s.Attributes() {
-		size += 8 + len(kv.Key) + len(kv.Value.Emit())
+		size += 8 + len(kv.Key) + len(kv.Value.String())
 	}
 	for _, e := range s.Events() {
 		size += 24 + len(e.Name)
 		for _, kv := range e.Attributes {
-			size += 8 + len(kv.Key) + len(kv.Value.Emit())
+			size += 8 + len(kv.Key) + len(kv.Value.String())
 		}
 	}
 	for _, l := range s.Links() {
 		size += 40
 		for _, kv := range l.Attributes {
-			size += 8 + len(kv.Key) + len(kv.Value.Emit())
+			size += 8 + len(kv.Key) + len(kv.Value.String())
 		}
 	}
 	return size

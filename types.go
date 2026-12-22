@@ -105,9 +105,3 @@ type User struct {
 	Username string `json:"username,omitempty"`
 	IP       string `json:"ip,omitempty"`
 }
-
-// ingestRequest is the wire format sent to the LogTide ingest endpoint.
-type ingestRequest struct {
-	Logs []LogEntry `json:"logs"`
-}
-
