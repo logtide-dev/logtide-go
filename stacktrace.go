@@ -6,18 +6,29 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 )
 
 const sdkPkgPrefix = "github.com/logtide-dev/logtide-sdk-go"
 
+const (
+	// maxFrames is how many frames of a stack are kept, the innermost ones:
+	// the server reads no more.
+	maxFrames = 100
+	// maxCauses is how many errors of a chain are recorded.
+	maxCauses = 10
+)
+
 // NewStacktrace captures the current goroutine's call stack, stripping
-// SDK-internal and Go runtime frames.
+// SDK-internal and Go runtime frames. The innermost 100 frames are kept, in the
+// order of Stacktrace: the innermost last.
 //
 // skip controls how many additional frames above the SDK boundary are skipped.
 // Pass 0 to start from the immediate caller of NewStacktrace.
 func NewStacktrace(skip int) *Stacktrace {
-	pcs := make([]uintptr, 64)
+	// room over maxFrames for the frames that are left out
+	pcs := make([]uintptr, maxFrames+32)
 	n := runtime.Callers(skip+2, pcs) // +2: runtime.Callers + NewStacktrace
 	return buildStacktrace(pcs[:n])
 }
@@ -28,7 +39,7 @@ func NewStacktrace(skip int) *Stacktrace {
 // type with uintptr as its underlying element type). Falls back to capturing
 // the current call stack.
 func ExtractStacktrace(err error) *Stacktrace {
-	for err != nil {
+	for depth := 0; err != nil && depth < maxCauses; depth++ {
 		if pcs := tryExtractPkgErrorsStack(err); pcs != nil {
 			return buildStacktrace(pcs)
 		}
@@ -94,10 +105,10 @@ func buildStacktrace(pcs []uintptr) *Stacktrace {
 		}
 	}
 
-	// Reverse so innermost frame is last (standard convention).
-	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
-		result[i], result[j] = result[j], result[i]
-	}
+	// The runtime lists the innermost call first. Stacktrace has it last; it is
+	// turned around again when sent (see wire.go).
+	result = result[:min(len(result), maxFrames)]
+	slices.Reverse(result)
 
 	return &Stacktrace{Frames: result}
 }

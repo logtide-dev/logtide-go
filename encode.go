@@ -44,8 +44,9 @@ func cleanMap(m map[string]any) map[string]any {
 	return out
 }
 
-// trimEntry cuts the largest metadata values of e, then breadcrumbs and the
-// message, until about size-maxEntryBytes are gone.
+// trimEntry cuts the largest metadata values of e, then breadcrumbs, the
+// outermost stack frames and the message, until about size-maxEntryBytes are
+// gone.
 func trimEntry(e LogEntry, size int) LogEntry {
 	const marker = "[truncated]"
 	excess := size - maxEntryBytes + 64
@@ -70,6 +71,13 @@ func trimEntry(e LogEntry, size int) LogEntry {
 		data, _ := jsonsafe.Marshal(e.Breadcrumbs)
 		e.Breadcrumbs, excess = nil, excess-len(data)
 	}
+	// the innermost frames say where it happened, and go last
+	for keep := maxFrames / 2; excess > 0 && len(e.Errors) > 0 && keep >= 10; keep /= 2 {
+		before, _ := jsonsafe.Marshal(e.Errors)
+		e.Errors = innermost(e.Errors, keep)
+		after, _ := jsonsafe.Marshal(e.Errors)
+		excess -= len(before) - len(after)
+	}
 	if excess > 0 && len(e.Message) > 1<<10 {
 		cut := max(1<<10, len(e.Message)-excess)
 		for cut > 0 && !utf8.RuneStart(e.Message[cut]) {
@@ -79,4 +87,16 @@ func trimEntry(e LogEntry, size int) LogEntry {
 	}
 	e.Metadata["_truncated"] = true
 	return e
+}
+
+// innermost returns a copy of the chain with at most n frames for each error,
+// the innermost ones.
+func innermost(chain []Exception, n int) []Exception {
+	out := slices.Clone(chain)
+	for i, ex := range out {
+		if ex.Stacktrace != nil && len(ex.Stacktrace.Frames) > n {
+			out[i].Stacktrace = &Stacktrace{Frames: ex.Stacktrace.Frames[len(ex.Stacktrace.Frames)-n:]}
+		}
+	}
+	return out
 }

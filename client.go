@@ -386,7 +386,8 @@ func scopeFromContextOrHub(ctx context.Context) *Scope {
 // extractExceptions serialises an error chain into a slice of Exception values.
 func extractExceptions(err error, attachStack bool) []Exception {
 	var result []Exception
-	for err != nil {
+	// the cap also ends an error that is its own cause
+	for err != nil && len(result) < maxCauses {
 		ex := Exception{
 			Type:  fmt.Sprintf("%T", err),
 			Value: err.Error(),

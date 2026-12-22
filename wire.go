@@ -2,6 +2,7 @@ package logtide
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 )
@@ -177,8 +178,10 @@ func (e *LogEntry) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// toStructuredException converts an error chain (outermost first, as built
-// by extractExceptions) into the backend's nested cause representation.
+// toStructuredException converts an error chain (the outermost error first, as
+// built by extractExceptions) into the backend's nested cause representation.
+// The frames are sent innermost first, the reverse of Stacktrace.Frames, and no
+// more than the innermost maxFrames: the server groups errors by the first ones.
 func toStructuredException(chain []Exception) *structuredException {
 	var root *structuredException
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -190,9 +193,10 @@ func toStructuredException(chain []Exception) *structuredException {
 			Cause:    root,
 		}
 		if ex.Stacktrace != nil {
-			node.Stacktrace = make([]structuredFrame, 0, len(ex.Stacktrace.Frames))
-			for _, f := range ex.Stacktrace.Frames {
-				node.Stacktrace = append(node.Stacktrace, toStructuredFrame(f))
+			frames := ex.Stacktrace.Frames
+			node.Stacktrace = make([]structuredFrame, 0, min(len(frames), maxFrames))
+			for j := len(frames) - 1; j >= 0 && len(node.Stacktrace) < maxFrames; j-- {
+				node.Stacktrace = append(node.Stacktrace, toStructuredFrame(frames[j]))
 			}
 		}
 		root = node
@@ -226,8 +230,8 @@ func toStructuredFrame(f Frame) structuredFrame {
 	return sf
 }
 
-// fromStructuredException flattens the nested cause chain back into the
-// outermost-first slice used by the SDK.
+// fromStructuredException flattens the nested cause chain back into the slice
+// used by the SDK, with the frames in the order of Stacktrace again.
 func fromStructuredException(se *structuredException) []Exception {
 	var out []Exception
 	for cur := se; cur != nil; cur = cur.Cause {
@@ -237,6 +241,7 @@ func fromStructuredException(se *structuredException) []Exception {
 			for _, sf := range cur.Stacktrace {
 				frames = append(frames, fromStructuredFrame(sf))
 			}
+			slices.Reverse(frames)
 			ex.Stacktrace = &Stacktrace{Frames: frames}
 		}
 		out = append(out, ex)

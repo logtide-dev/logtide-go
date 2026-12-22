@@ -32,6 +32,8 @@ A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
 
 ### Changed
 
+- errors are grouped by where they happened: stack frames are now sent innermost first, so existing error groups are made anew once after the upgrade. `Stacktrace.Frames`, as event processors see it, keeps its order
+- at most 100 frames, the innermost, and 10 causes are recorded. An error that was its own cause made `CaptureError` loop for ever
 - new defaults: `MaxRetries` 30 (was 3), `RetryMaxBackoff` 10 s (was 60 s), `CircuitBreakerTimeout` 10 s (was 30 s), `RequestTimeout` 30 s (was `FlushTimeout`)
 - a negative `CircuitBreakerThreshold` or `MaxRetries` disables it (zero still means the default)
 - `ErrCircuitOpen` is no longer returned: nothing is dropped because the breaker is open

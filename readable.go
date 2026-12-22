@@ -16,7 +16,6 @@ import (
 const (
 	// maxSafeInteger is the largest integer a float holds exactly.
 	maxSafeInteger = 1 << 53
-	maxCauses      = 10
 	maxDepth       = 100
 )
 

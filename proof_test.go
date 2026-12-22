@@ -8,8 +8,10 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	logtide "github.com/logtide-dev/logtide-sdk-go"
 )
@@ -215,5 +217,140 @@ func TestHostnameOption(t *testing.T) {
 		} else if sent != c.want {
 			t.Errorf("%s: hostname %v, want %s", name, sent, c.want)
 		}
+	}
+}
+
+// deep calls fn a given number of calls down.
+func deep(n int, fn func()) {
+	if n == 0 {
+		fn()
+		return
+	}
+	deep(n-1, fn)
+}
+
+type sentFrame struct {
+	Function string `json:"function"`
+	Line     int    `json:"line"`
+}
+
+type sentException struct {
+	Message    string         `json:"message"`
+	Stacktrace []sentFrame    `json:"stacktrace"`
+	Cause      *sentException `json:"cause"`
+}
+
+func exceptionOf(t *testing.T, e logtide.LogEntry) *sentException {
+	t.Helper()
+	data, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent struct {
+		Metadata struct {
+			Exception *sentException `json:"exception"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(data, &sent); err != nil || sent.Metadata.Exception == nil {
+		t.Fatalf("%v %s", err, data)
+	}
+	return sent.Metadata.Exception
+}
+
+// On the wire the line that captured comes first; processors keep reading the
+// documented order, outermost first.
+func TestInnermostFrameIsSentFirst(t *testing.T) {
+	var got *logtide.LogEntry
+	client, err := logtide.NewClient(logtide.ClientOptions{
+		Service: "s", Transport: logtide.NoopTransport{},
+		BeforeSend: func(e *logtide.LogEntry, _ *logtide.EventHint) *logtide.LogEntry { got = e; return e },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line int
+	deep(150, func() {
+		_, _, line, _ = runtime.Caller(0)
+		client.CaptureError(context.Background(), &wrapped{errors.New("root cause")}, nil) // the line after
+	})
+	line++
+
+	public := got.Errors[0].Stacktrace.Frames
+	if last := public[len(public)-1]; last.Lineno != line {
+		t.Errorf("processors: the last frame is line %d, want %d", last.Lineno, line)
+	}
+	for ex, n := exceptionOf(t, *got), 0; ; ex, n = ex.Cause, n+1 {
+		if ex == nil {
+			if n != 2 {
+				t.Errorf("%d exceptions", n)
+			}
+			break
+		}
+		if len(ex.Stacktrace) != 100 || ex.Stacktrace[0].Line != line || !strings.Contains(ex.Stacktrace[1].Function, "deep") {
+			t.Errorf("%s: %d frames, first %+v, want line %d", ex.Message, len(ex.Stacktrace), ex.Stacktrace[:min(2, len(ex.Stacktrace))], line)
+		}
+	}
+
+	// read back, the order is the public one again
+	data, _ := json.Marshal(*got)
+	var back logtide.LogEntry
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	frames := back.Errors[0].Stacktrace.Frames
+	if frames[len(frames)-1].Lineno != line {
+		t.Errorf("read back: last line %d", frames[len(frames)-1].Lineno)
+	}
+}
+
+// Trimming an entry for size drops the outermost frames first.
+func TestTrimmedEntryKeepsTheInnermostFrames(t *testing.T) {
+	c, s := connect(t, nil)
+	var chain []logtide.Exception
+	for range 10 {
+		frames := make([]logtide.Frame, 100)
+		for i := range frames {
+			frames[i] = logtide.Frame{Function: strings.Repeat("f", 200), Lineno: i + 1}
+		}
+		chain = append(chain, logtide.Exception{Type: "t", Value: "v", Stacktrace: &logtide.Stacktrace{Frames: frames}})
+	}
+	entry := &logtide.LogEntry{Message: "m", Errors: chain}
+	c.CaptureEntry(bg, entry)
+	c.Flush(bg)
+	if len(s.bodies) != 1 || s.bodies[0] > 100<<10 {
+		t.Fatalf("%v bytes", s.bodies)
+	}
+	ex := s.logs[0]["metadata"].(map[string]any)["exception"].(map[string]any)
+	for ex != nil {
+		frames := ex["stacktrace"].([]any)
+		if len(frames) < 10 || frames[0].(map[string]any)["line"] != 100.0 {
+			t.Errorf("%d frames, first %v", len(frames), frames[0])
+		}
+		ex, _ = ex["cause"].(map[string]any)
+	}
+	if len(chain[0].Stacktrace.Frames) != 100 {
+		t.Error("the caller's entry was changed")
+	}
+}
+
+// The server reads ten causes; an error that is its own cause ends there.
+func TestCauseThatLoops(t *testing.T) {
+	var got *logtide.LogEntry
+	client, _ := logtide.NewClient(logtide.ClientOptions{
+		Service: "s", Transport: logtide.NoopTransport{},
+		BeforeSend: func(e *logtide.LogEntry, _ *logtide.EventHint) *logtide.LogEntry { got = e; return e },
+	})
+	done := make(chan struct{})
+	go func() {
+		client.CaptureError(context.Background(), &selfCause{}, nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CaptureError does not return")
+	}
+	if len(got.Errors) != 10 {
+		t.Errorf("%d causes", len(got.Errors))
 	}
 }

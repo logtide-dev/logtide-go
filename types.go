@@ -83,7 +83,9 @@ type Exception struct {
 }
 
 // Stacktrace holds the ordered list of frames for an Exception.
-// Frames are ordered outermost-first (deepest caller last).
+// Frames are ordered outermost-first: the line that captured or threw is the
+// last one. On the wire the order is the opposite, innermost first, as the
+// server reads it.
 type Stacktrace struct {
 	Frames []Frame `json:"frames"`
 }

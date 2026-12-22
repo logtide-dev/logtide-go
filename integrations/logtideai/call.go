@@ -329,7 +329,8 @@ func (c *Call) endAt(at time.Time) {
 // statusCode reads the StatusCode field the client libraries put on their errors.
 func statusCode(err error) (status int) {
 	guard(func() {
-		for ; err != nil; err = unwrap(err) {
+		// bounded: an error can be its own cause
+		for depth := 0; err != nil && depth < 10; depth, err = depth+1, unwrap(err) {
 			v := reflect.Indirect(reflect.ValueOf(err))
 			if v.Kind() != reflect.Struct {
 				continue
