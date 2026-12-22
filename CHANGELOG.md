@@ -35,6 +35,7 @@ A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
 - `logtideai.OpenAI(options)` and `logtideai.Anthropic(options)`: request middleware for the official `openai-go` and `anthropic-sdk-go` clients, streaming and tool runners included. The SDK does not depend on either client
 - `logtideai.StartCall` for other providers and for tool executions, `logtideai.WithConversation` to group the calls of one conversation
 - prompts, answers, tool arguments and error messages are not recorded unless `CaptureContent` is set
+- streams still open on `Client.Close` or on the shutdown of the `ConfigureTracing` provider are exported with what they received. `logtideai.EndOpenCalls()` does it for other providers
 - `Scope.SetTraceContextSampled` and `Scope.TraceSampled`: a scope keeps the sampled flag of its trace context
 
 ### Fixed

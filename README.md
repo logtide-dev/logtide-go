@@ -389,7 +389,9 @@ logtideai.Options{
 With `CaptureContent: true` messages and system instructions are recorded in the
 OpenTelemetry GenAI shape. Images, audio and documents are replaced by their type
 and size, and the URLs of files, images and links given as message or tool result
-parts are removed. A URL written inside ordinary text stays. Each attribute is kept under 10 240 characters:
+parts are removed, and resources embedded in MCP tool results become their type
+and size. A URL written inside ordinary text stays. Each attribute is kept under
+10 240 characters:
 the oldest messages are dropped first, then long strings are shortened.
 
 `gen_ai.usage.input_tokens` is always all input tokens, cached ones included,
@@ -426,9 +428,13 @@ Good to know:
   2, ...). It is read from the client's `X-Stainless-Retry-Count` header, so it
   is missing if you remove or override that header.
 - A stream span ends when the stream delivers its last event, fails, is closed or
-  its context is cancelled. Close your streams: one left open halfway records
-  nothing. At most 1000 calls wait for their response to be read, older ones are
-  dropped.
+  its context is cancelled. A stream still open when the SDK is closed is exported
+  with what it received, ending at its last byte. At most 1000 calls can be open,
+  older ones are dropped.
+- **Close before you exit.** Go has no exit hook. `tp.Shutdown` of the provider
+  from `ConfigureTracing` ends the open calls and sends them; `client.Close()`
+  ends them too, so call it before `tp.Shutdown`. With a `TracerProvider` of your
+  own, call `logtideai.EndOpenCalls()` before shutting it down.
 - Add the Anthropic middleware before a Bedrock or Vertex option, which rewrite
   the request path. These platforms are not tested.
 - Not recorded: the legacy completions endpoint, the Assistants, Realtime and
