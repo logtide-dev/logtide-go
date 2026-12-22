@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -311,10 +312,17 @@ func (c *Call) fail(errorType, message string) {
 }
 
 // End finishes the span. Later calls on the handle do nothing.
-func (c *Call) End() {
+func (c *Call) End() { c.endAt(time.Time{}) }
+
+// endAt finishes the span as of at, or now when at is zero.
+func (c *Call) endAt(at time.Time) {
 	c.do(func() {
 		c.ended = true
-		c.span.End()
+		if at.IsZero() {
+			c.span.End()
+		} else {
+			c.span.End(trace.WithTimestamp(at))
+		}
 	})
 }
 

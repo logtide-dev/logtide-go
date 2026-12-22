@@ -15,6 +15,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	logtide "github.com/logtide-dev/logtide-sdk-go"
+	"github.com/logtide-dev/logtide-sdk-go/internal/closing"
 )
 
 // TracesPath is the OTLP/HTTP traces endpoint of a LogTide instance.
@@ -167,6 +168,17 @@ func (e *Exporter) mergeResource(in *resource.Resource, o logtide.ClientOptions)
 	return out
 }
 
+// closer finishes what the SDK still has open when the provider shuts down.
+type closer struct{}
+
+func (closer) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (closer) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (closer) ForceFlush(context.Context) error                { return nil }
+func (closer) Shutdown(context.Context) error {
+	closing.Run()
+	return nil
+}
+
 // TracingOptions configures ConfigureTracing.
 type TracingOptions struct {
 	// DSN is the LogTide DSN (https://{api_key}@{host}). Alternatively set
@@ -290,6 +302,8 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(NewSampler(rate)),
+		// before the batcher: what it ends on shutdown is still exported
+		sdktrace.WithSpanProcessor(closer{}),
 		sdktrace.WithBatcher(scopeFiller{exp}),
 	)
 	if !opts.SkipGlobal {

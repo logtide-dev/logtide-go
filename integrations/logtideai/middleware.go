@@ -18,9 +18,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/logtide-dev/logtide-sdk-go/internal/closing"
 )
 
 // Middleware is the request middleware of the official OpenAI and Anthropic
@@ -71,8 +74,28 @@ const (
 	endEvent = 64 << 10
 )
 
-// maxOpen caps the calls waiting for their response to be read; the oldest is
-// then dropped without being exported.
+func init() { closing.Register(EndOpenCalls) }
+
+// EndOpenCalls ends the calls still open, such as a stream left unread, with
+// what they received so far and the time of its last byte. Client.Close and the
+// Shutdown of the provider made by otelexport.ConfigureTracing do it; with a
+// provider of your own call it before shutting that down.
+func EndOpenCalls() {
+	open.Lock()
+	calls := make([]*exchange, 0, open.calls.Len())
+	for e := open.calls.Front(); e != nil; e = e.Next() {
+		if x, ok := e.Value.(*exchange); ok {
+			calls = append(calls, x)
+		}
+	}
+	open.Unlock()
+	for _, x := range calls {
+		x.abandon()
+	}
+}
+
+// maxOpen caps the calls not finished yet; the oldest is then dropped without
+// being exported.
 const maxOpen = 1000
 
 var open = struct {
@@ -158,6 +181,9 @@ func begin(req *http.Request, provider string, e *endpoint, o Options) *exchange
 	}
 	x := &exchange{ctx: ctx, endpoint: e, call: call}
 	guard(func() { x.describe(req, id) })
+	if oldest := x.track(); oldest != nil {
+		oldest.forget()
+	}
 	return x
 }
 
@@ -172,6 +198,7 @@ type exchange struct {
 	done      bool
 	stop      func() bool
 	place     *list.Element // in open
+	seen      time.Time     // when the last byte of the response came
 
 	// what was read of the response
 	events    *eventReader
@@ -218,8 +245,14 @@ func (x *exchange) describe(req *http.Request, id string) {
 // observe looks at what the transport returned and either ends the span or
 // puts a watcher on the response body.
 func (x *exchange) observe(res *http.Response, err error) {
+	// the call may be ended or dropped from elsewhere meanwhile
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.done {
+		return
+	}
 	if err != nil || res == nil {
-		x.finish(err)
+		x.finishLocked(err)
 		return
 	}
 	hasBody := res.Body != nil && res.Body != http.NoBody
@@ -230,12 +263,12 @@ func (x *exchange) observe(res *http.Response, err error) {
 		x.failure = true
 		// the message is only in the body, and only wanted with content on
 		if !x.call.capture || !hasBody {
-			x.finish(nil)
+			x.finishLocked(nil)
 			return
 		}
 	} else {
 		if !hasBody {
-			x.finish(nil)
+			x.finishLocked(nil)
 			return
 		}
 		media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
@@ -247,20 +280,13 @@ func (x *exchange) observe(res *http.Response, err error) {
 	}
 	res.Body = &watchedBody{body: res.Body, x: x}
 	// a caller may give up without reading or closing
-	stop := context.AfterFunc(x.ctx, func() { x.finish(x.ctx.Err()) })
-	if oldest := x.watch(stop); oldest != nil {
-		oldest.forget()
-	}
+	x.stop = context.AfterFunc(x.ctx, func() { x.finish(x.ctx.Err()) })
 }
 
-// watch counts x among the open calls and returns the one it pushes out.
-func (x *exchange) watch(stop func() bool) (oldest *exchange) {
+// track counts x among the open calls and returns the one it pushes out.
+func (x *exchange) track() (oldest *exchange) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	x.stop = stop
-	if x.done {
-		return nil
-	}
 	open.Lock()
 	defer open.Unlock()
 	x.place = open.calls.PushBack(x)
@@ -292,6 +318,14 @@ func (x *exchange) forget() {
 	}
 	x.close()
 	x.body, x.tail, x.collector, x.events = nil, nil, nil, nil
+}
+
+// abandon ends a call whose answer nobody will read further: with what came, at
+// the time it came, and not as an error.
+func (x *exchange) abandon() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.endLocked(nil, x.seen)
 }
 
 // event records one event of a stream. It needs x.mu.
@@ -375,6 +409,7 @@ func (x *exchange) data(p []byte) {
 	if x.done {
 		return
 	}
+	x.seen = time.Now()
 	if x.events != nil {
 		x.events.feed(p)
 		// the caller may well stop here without closing the stream
@@ -410,18 +445,31 @@ func (x *exchange) finish(err error) {
 }
 
 func (x *exchange) finishLocked(err error) {
+	var at time.Time
+	if x.streaming && x.cancelled(err) {
+		at = x.seen
+	}
+	x.endLocked(err, at)
+}
+
+// cancelled reports that the caller gave up, whatever cause it gave.
+func (x *exchange) cancelled(err error) bool {
+	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(x.ctx.Err(), context.Canceled))
+}
+
+// endLocked ends the span as of at, or now when at is zero. It needs x.mu.
+func (x *exchange) endLocked(err error, at time.Time) {
 	if x.done {
 		return
 	}
 	x.close()
 	guard(func() { x.collect(err != nil) })
 	// a stream the caller gave up on is abandoned, not failed
-	abandoned := x.streaming && (errors.Is(err, context.Canceled) || errors.Is(x.ctx.Err(), context.Canceled))
-	if err != nil && !abandoned {
+	if err != nil && (!x.streaming || !x.cancelled(err)) {
 		x.call.RecordError(err)
 	}
 	x.body, x.tail, x.collector, x.events = nil, nil, nil, nil
-	x.call.End()
+	x.call.endAt(at)
 }
 
 // collect records the response. It needs x.mu. A plain answer whose reading
@@ -515,7 +563,8 @@ func (w *watchedBody) Read(p []byte) (int, error) {
 
 func (w *watchedBody) Close() error {
 	err := w.body.Close()
-	guard(func() { w.x.finish(nil) })
+	// closed before the end: what was read is all there is
+	guard(w.x.abandon)
 	return err
 }
 

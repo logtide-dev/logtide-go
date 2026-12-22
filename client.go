@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"sync"
 	"time"
+
+	"github.com/logtide-dev/logtide-sdk-go/internal/closing"
 )
 
 // sdkVersion is embedded in the User-Agent header and SDK metadata.
@@ -256,6 +258,12 @@ func (c *Client) Close() {
 	}
 	c.closed = true
 	c.mu.Unlock()
+
+	// what is still open, such as a stream of an AI call, is finished now,
+	// unless another client is the one of the process
+	if current := CurrentHub().Client(); current == nil || current == c {
+		closing.Run()
+	}
 
 	c.transport.Close()
 }
