@@ -23,7 +23,7 @@ func TestStandardLibraryFramesAreNotInApp(t *testing.T) {
 	}
 	var line int
 	// a standard library call between the test and the log
-	strings.Map(func(r rune) rune {
+	_ = strings.Map(func(r rune) rune {
 		_, _, line, _ = runtime.Caller(0)
 		slog.New(logtideslog.New(client, nil)).ErrorContext(context.Background(), "failed", "err", errors.New("x"))
 		return r
