@@ -86,7 +86,7 @@ func TestBigIntegersAndOddFloats(t *testing.T) {
 	_, md := wire(t, logtide.LogEntry{Metadata: map[string]any{
 		"big": int64(9007199254740993), "neg": int64(-9007199254740993), "u64": uint64(math.MaxUint64),
 		"very": huge, "safe": int64(9007199254740992), "small": 42, "list": []int64{9007199254740993, 1},
-		"in": map[string]any{"a": []any{int(9007199254740993)}},
+		"in":  map[string]any{"a": []any{int(9007199254740993)}},
 		"nan": math.NaN(), "inf": math.Inf(1), "ninf": float32(math.Inf(-1)), "floats": []float64{math.NaN(), 0.5},
 		"float": 1.5e308,
 	}})
