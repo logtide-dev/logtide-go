@@ -9,7 +9,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -28,19 +27,6 @@ const scopeName = "logtide-go"
 // tracesEndpoint returns the OTLP traces URL for a parsed DSN.
 func tracesEndpoint(d *logtide.DSN) string {
 	return d.Scheme + "://" + d.Host + d.Path + TracesPath
-}
-
-// newOTLPExporter builds the official OTLP/HTTP trace exporter pointed at a
-// LogTide instance.
-func newOTLPExporter(endpoint, apiKey string, hc *http.Client) (sdktrace.SpanExporter, error) {
-	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpointURL(endpoint),
-		otlptracehttp.WithHeaders(map[string]string{"X-API-Key": apiKey}),
-	}
-	if hc != nil {
-		opts = append(opts, otlptracehttp.WithHTTPClient(hc))
-	}
-	return otlptracehttp.New(context.Background(), opts...)
 }
 
 // exportSpans sends spans through the lazily built OTLP exporter.
@@ -81,7 +67,7 @@ func (e *Exporter) inner() (sdktrace.SpanExporter, *logtide.Client) {
 	if err != nil {
 		return nil, e.client
 	}
-	exp, err := newOTLPExporter(tracesEndpoint(d), d.APIKey, o.HTTPClient)
+	exp, err := newOTLPExporter(tracesEndpoint(d), d.APIKey, o)
 	if err != nil {
 		return nil, e.client
 	}
@@ -253,6 +239,13 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 		}
 	}
 
+	// the buffer takes its limits from the client of logtide.Init, if any
+	limits := logtide.NewClientOptions()
+	if c := logtide.CurrentHub().Client(); c != nil {
+		limits = c.Options()
+	}
+	limits.HTTPClient = opts.HTTPClient
+
 	var endpoint, key string
 	switch {
 	case opts.DSN != "":
@@ -277,7 +270,7 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 		}
 	}
 
-	exp, err := newOTLPExporter(endpoint, key, opts.HTTPClient)
+	exp, err := newOTLPExporter(endpoint, key, limits)
 	if err != nil {
 		return nil, err
 	}
