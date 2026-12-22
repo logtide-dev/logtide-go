@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 )
 
@@ -121,8 +122,40 @@ func isGoRuntime(fn string) bool {
 		strings.HasPrefix(fn, "reflect.")
 }
 
+// goSource is where the standard library was compiled from, "" in a binary
+// built with -trimpath.
+var goSource = func() string {
+	f := runtime.FuncForPC(reflect.ValueOf(strings.Contains).Pointer())
+	if f == nil {
+		return ""
+	}
+	file, _ := f.FileLine(f.Entry())
+	return strings.TrimSuffix(file, "strings/strings.go")
+}()
+
+// mainModule is the path of the application's module.
+var mainModule = func() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		return info.Main.Path
+	}
+	return ""
+}()
+
+func isStandard(fn, file, source, module string) bool {
+	if source != "" {
+		return strings.HasPrefix(file, source)
+	}
+	// without paths: a package of the standard library has no domain in its
+	// first element, and is neither main nor part of the application
+	pkg := moduleFromFunc(fn)
+	first, _, _ := strings.Cut(pkg, "/")
+	ours := pkg == "main" || module != "" && (pkg == module || strings.HasPrefix(pkg, module+"/"))
+	return !ours && !strings.Contains(first, ".")
+}
+
 func isInApp(fn, file string) bool {
 	return !isGoRuntime(fn) &&
+		!isStandard(fn, file, goSource, mainModule) &&
 		!strings.Contains(file, "/vendor/") &&
 		!strings.Contains(file, "go/pkg/mod/")
 }
