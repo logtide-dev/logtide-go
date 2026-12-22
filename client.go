@@ -310,8 +310,15 @@ func (c *Client) captureEntry(ctx context.Context, entry *LogEntry, hint *EventH
 		entry.SpanID = spanID
 	}
 
-	// 3. Merge active scope.
-	if scope := scopeFromContextOrHub(ctx); scope != nil {
+	// 3. Merge active scope. The client of Init uses the global one when the
+	// context has none.
+	scope := scopeFromContextOrHub(ctx)
+	if scope == nil {
+		if hub := CurrentHub(); hub.Client() == c {
+			scope = hub.Scope()
+		}
+	}
+	if scope != nil {
 		if entry = scope.ApplyToEntry(entry); entry == nil {
 			return ""
 		}
