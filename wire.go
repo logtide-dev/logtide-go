@@ -8,7 +8,7 @@ import (
 
 // The ingest endpoint (POST /api/v1/ingest) validates every log against a
 // strict schema accepting only: time, service, level, message, metadata,
-// trace_id, span_id, session_id. Unknown top-level fields are silently
+// trace_id, span_id, session_id, hostname. Unknown top-level fields are silently
 // dropped server-side, so SDK-level fields (event_id, tags, breadcrumbs,
 // errors, release, environment, server_name) must travel inside metadata.
 // Exceptions use the backend's StructuredException contract
@@ -23,7 +23,11 @@ type wireLogEntry struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 	TraceID  string         `json:"trace_id,omitempty"`
 	SpanID   string         `json:"span_id,omitempty"`
+	Hostname string         `json:"hostname,omitempty"`
 }
+
+// maxHostname is the longest host name the server accepts.
+const maxHostname = 255
 
 // structuredException mirrors the backend's StructuredException type.
 type structuredException struct {
@@ -54,6 +58,9 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 		TraceID: e.TraceID,
 		SpanID:  e.SpanID,
 	}
+	if w.Hostname = e.ServerName; len(w.Hostname) > maxHostname {
+		w.Hostname = strings.ToValidUTF8(w.Hostname[:maxHostname], "")
+	}
 	// A zero timestamp is omitted so the backend defaults to ingestion time.
 	if !e.Timestamp.IsZero() {
 		w.Time = e.Timestamp.UTC().Format(time.RFC3339Nano)
@@ -79,7 +86,7 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 		md["tags"] = e.Tags
 	}
 	if len(e.Breadcrumbs) > 0 {
-		md["breadcrumbs"] = e.Breadcrumbs
+		md["breadcrumbs"] = readableCrumbs(e.Breadcrumbs)
 	}
 	if len(e.Errors) > 0 {
 		// Caller-provided metadata.exception wins over the SDK chain.
@@ -91,7 +98,7 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 	if _, ok := md["sdk"]; !ok {
 		md["sdk"] = map[string]string{"name": "logtide-go", "version": sdkVersion}
 	}
-	w.Metadata = md
+	w.Metadata = readableMetadata(md)
 
 	return json.Marshal(w)
 }
@@ -107,6 +114,7 @@ func (e *LogEntry) UnmarshalJSON(data []byte) error {
 		Metadata map[string]json.RawMessage `json:"metadata"`
 		TraceID  string                     `json:"trace_id"`
 		SpanID   string                     `json:"span_id"`
+		Hostname string                     `json:"hostname"`
 	}
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
@@ -118,6 +126,8 @@ func (e *LogEntry) UnmarshalJSON(data []byte) error {
 		Message: w.Message,
 		TraceID: w.TraceID,
 		SpanID:  w.SpanID,
+
+		ServerName: w.Hostname,
 	}
 	if w.Time != "" {
 		if t, err := time.Parse(time.RFC3339Nano, w.Time); err == nil {

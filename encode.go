@@ -15,6 +15,8 @@ const maxEntryBytes = 100 << 10
 // serialised costs nothing but itself.
 func encodeEntry(entry *LogEntry) ([]byte, error) {
 	e := *entry
+	// before measuring: an error is as long as its message
+	e.Metadata = readableMetadata(e.Metadata)
 	data, err := jsonsafe.Marshal(e)
 	if err != nil {
 		e.Metadata = cleanMap(e.Metadata)
