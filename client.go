@@ -7,10 +7,12 @@ import (
 	"math/rand"
 	"sync"
 	"time"
+
+	"github.com/logtide-dev/logtide-sdk-go/internal/closing"
 )
 
 // sdkVersion is embedded in the User-Agent header and SDK metadata.
-const sdkVersion = "1.1.0"
+const sdkVersion = "1.2.0"
 
 // Version is the SDK version, reported as the instrumentation scope version of
 // the spans the SDK creates.
@@ -59,7 +61,19 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.FlushTimeout <= 0 {
 		opts.FlushTimeout = defaults.FlushTimeout
 	}
-	if opts.MaxRetries <= 0 {
+	if opts.MaxBufferSize <= 0 {
+		opts.MaxBufferSize = defaults.MaxBufferSize
+	}
+	if opts.MaxBufferBytes <= 0 {
+		opts.MaxBufferBytes = defaults.MaxBufferBytes
+	}
+	if opts.MaxBatchBytes <= 0 {
+		opts.MaxBatchBytes = defaults.MaxBatchBytes
+	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = defaults.RequestTimeout
+	}
+	if opts.MaxRetries == 0 {
 		opts.MaxRetries = defaults.MaxRetries
 	}
 	if opts.RetryMinBackoff <= 0 {
@@ -68,7 +82,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.RetryMaxBackoff <= 0 {
 		opts.RetryMaxBackoff = defaults.RetryMaxBackoff
 	}
-	if opts.CircuitBreakerThreshold <= 0 {
+	if opts.CircuitBreakerThreshold == 0 {
 		opts.CircuitBreakerThreshold = defaults.CircuitBreakerThreshold
 	}
 	if opts.CircuitBreakerTimeout <= 0 {
@@ -94,7 +108,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	c := &Client{
 		opts:       opts,
 		dsn:        dsn,
-		serverName: resolveServerName(opts.ServerName),
+		serverName: resolveHostname(opts),
 	}
 
 	if opts.Transport != nil {
@@ -206,6 +220,7 @@ func (c *Client) CaptureEntry(ctx context.Context, entry *LogEntry) EventID {
 	closed := c.closed
 	c.mu.RUnlock()
 	if closed {
+		c.countDropped()
 		return ""
 	}
 	if entry.Level == "" {
@@ -224,15 +239,16 @@ func ExceptionsFromError(err error) []Exception {
 	return extractExceptions(err, true)
 }
 
-// Flush blocks until all buffered entries are delivered or ctx is cancelled.
-// Returns true if all entries were flushed before ctx expired.
+// Flush sends what is buffered and waits for it, until ctx is done or, without a
+// deadline, for FlushTimeout. It returns early when the server cannot be
+// reached: the entries stay buffered. Returns true if all were accepted.
 func (c *Client) Flush(ctx context.Context) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	// no lock: a flush waits for the network, and capture must not wait for it
 	return c.transport.Flush(ctx)
 }
 
-// Close flushes pending entries and shuts down the transport.
+// Close flushes pending entries, for up to FlushTimeout, and shuts down the
+// transport. What could not be sent is dropped and counted.
 // After Close(), log-level methods silently drop entries and return "".
 func (c *Client) Close() {
 	c.mu.Lock()
@@ -242,6 +258,12 @@ func (c *Client) Close() {
 	}
 	c.closed = true
 	c.mu.Unlock()
+
+	// what is still open, such as a stream of an AI call, is finished now,
+	// unless another client is the one of the process
+	if current := CurrentHub().Client(); current == nil || current == c {
+		closing.Run()
+	}
 
 	c.transport.Close()
 }
@@ -253,6 +275,7 @@ func (c *Client) log(ctx context.Context, level Level, message string, metadata 
 	closed := c.closed
 	c.mu.RUnlock()
 	if closed {
+		c.countDropped()
 		return ""
 	}
 
@@ -287,8 +310,15 @@ func (c *Client) captureEntry(ctx context.Context, entry *LogEntry, hint *EventH
 		entry.SpanID = spanID
 	}
 
-	// 3. Merge active scope.
-	if scope := scopeFromContextOrHub(ctx); scope != nil {
+	// 3. Merge active scope. The client of Init uses the global one when the
+	// context has none.
+	scope := scopeFromContextOrHub(ctx)
+	if scope == nil {
+		if hub := CurrentHub(); hub.Client() == c {
+			scope = hub.Scope()
+		}
+	}
+	if scope != nil {
 		if entry = scope.ApplyToEntry(entry); entry == nil {
 			return ""
 		}
@@ -356,7 +386,8 @@ func scopeFromContextOrHub(ctx context.Context) *Scope {
 // extractExceptions serialises an error chain into a slice of Exception values.
 func extractExceptions(err error, attachStack bool) []Exception {
 	var result []Exception
-	for err != nil {
+	// the cap also ends an error that is its own cause
+	for err != nil && len(result) < maxCauses {
 		ex := Exception{
 			Type:  fmt.Sprintf("%T", err),
 			Value: err.Error(),

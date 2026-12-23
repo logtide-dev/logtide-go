@@ -5,18 +5,30 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 )
 
 const sdkPkgPrefix = "github.com/logtide-dev/logtide-sdk-go"
 
+const (
+	// maxFrames is how many frames of a stack are kept, the innermost ones:
+	// the server reads no more.
+	maxFrames = 100
+	// maxCauses is how many errors of a chain are recorded.
+	maxCauses = 10
+)
+
 // NewStacktrace captures the current goroutine's call stack, stripping
-// SDK-internal and Go runtime frames.
+// SDK-internal and Go runtime frames. The innermost 100 frames are kept, in the
+// order of Stacktrace: the innermost last.
 //
 // skip controls how many additional frames above the SDK boundary are skipped.
 // Pass 0 to start from the immediate caller of NewStacktrace.
 func NewStacktrace(skip int) *Stacktrace {
-	pcs := make([]uintptr, 64)
+	// room over maxFrames for the frames that are left out
+	pcs := make([]uintptr, maxFrames+32)
 	n := runtime.Callers(skip+2, pcs) // +2: runtime.Callers + NewStacktrace
 	return buildStacktrace(pcs[:n])
 }
@@ -27,7 +39,7 @@ func NewStacktrace(skip int) *Stacktrace {
 // type with uintptr as its underlying element type). Falls back to capturing
 // the current call stack.
 func ExtractStacktrace(err error) *Stacktrace {
-	for err != nil {
+	for depth := 0; err != nil && depth < maxCauses; depth++ {
 		if pcs := tryExtractPkgErrorsStack(err); pcs != nil {
 			return buildStacktrace(pcs)
 		}
@@ -93,10 +105,10 @@ func buildStacktrace(pcs []uintptr) *Stacktrace {
 		}
 	}
 
-	// Reverse so innermost frame is last (standard convention).
-	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
-		result[i], result[j] = result[j], result[i]
-	}
+	// The runtime lists the innermost call first. Stacktrace has it last; it is
+	// turned around again when sent (see wire.go).
+	result = result[:min(len(result), maxFrames)]
+	slices.Reverse(result)
 
 	return &Stacktrace{Frames: result}
 }
@@ -121,21 +133,58 @@ func isGoRuntime(fn string) bool {
 		strings.HasPrefix(fn, "reflect.")
 }
 
+// goSource is where the standard library was compiled from, "" in a binary
+// built with -trimpath.
+var goSource = func() string {
+	f := runtime.FuncForPC(reflect.ValueOf(strings.Contains).Pointer())
+	if f == nil {
+		return ""
+	}
+	file, _ := f.FileLine(f.Entry())
+	return strings.TrimSuffix(file, "strings/strings.go")
+}()
+
+// mainModule is the path of the application's module.
+var mainModule = func() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		return info.Main.Path
+	}
+	return ""
+}()
+
+func isStandard(fn, file, source, module string) bool {
+	if source != "" {
+		return strings.HasPrefix(file, source)
+	}
+	// without paths: a package of the standard library has no domain in its
+	// first element, and is neither main nor part of the application
+	pkg := moduleFromFunc(fn)
+	first, _, _ := strings.Cut(pkg, "/")
+	ours := pkg == "main" || module != "" && (pkg == module || strings.HasPrefix(pkg, module+"/"))
+	return !ours && !strings.Contains(first, ".")
+}
+
 func isInApp(fn, file string) bool {
 	return !isGoRuntime(fn) &&
+		!isStandard(fn, file, goSource, mainModule) &&
 		!strings.Contains(file, "/vendor/") &&
 		!strings.Contains(file, "go/pkg/mod/")
 }
 
+// moduleFromFunc returns the package of a function as the runtime names it:
+// "github.com/org/pkg.(*T).Method.func1" is in "github.com/org/pkg".
 func moduleFromFunc(fn string) string {
-	// "github.com/org/pkg.FuncName" → "github.com/org/pkg"
-	if idx := strings.LastIndex(fn, "."); idx > 0 {
-		pkg := fn[:idx]
-		// strip method receiver: "(*Foo)" prefix
-		if paren := strings.LastIndex(pkg, "("); paren > 0 {
-			pkg = pkg[:paren-1]
-		}
-		return pkg
+	// the type arguments of a generic function have slashes and dots of their own
+	name, _, _ := strings.Cut(fn, "[")
+	start := strings.LastIndex(name, "/") + 1
+	first, rest, ok := strings.Cut(name[start:], ".")
+	if !ok {
+		return fn
 	}
-	return fn
+	end := start + len(first)
+	// gopkg.in puts a version after a dot: "gopkg.in/yaml.v3.Marshal"
+	if version, _, more := strings.Cut(rest, "."); more && strings.HasPrefix(name, "gopkg.in/") && strings.HasPrefix(version, "v") {
+		end += 1 + len(version)
+	}
+	return name[:end]
 }

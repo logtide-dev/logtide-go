@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-23
+
+### Fixed: delivery after a server outage
+
+A 20 second outage at 200 logs per second lost 3 477 entries, a 60 second one
+13 901. Both now lose none.
+
+- the backlog was sent in one request, and entries were dropped while the circuit breaker was open or after three retries. They are now kept in a bounded buffer, sent in order and in requests of at most 1000 entries and 5 MiB
+- a `400` or `413` dropped the whole batch and counted against the circuit breaker. The batch is now split, and only the entry at fault is dropped. A server that refuses everything costs one request per batch after the first two
+- a custom HTTP transport that ignores cancellation could stop delivery for good: a request is now given up on 5 seconds past its timeout
+- one entry that could not be serialised lost the batch, and a panicking `MarshalJSON` crashed the process
+- `Client.Flush` held a lock that could make capture wait behind `Close`
+- spans were lost when an outage outlasted the queue or the retries of the OpenTelemetry exporter
+- entries are serialised when they are captured, so changing a map afterwards cannot race with the send
+- a DSN that already ends in `/api/v1/ingest` no longer gets it twice
+
+### Fixed: what reaches the server
+
+- an `error` in metadata was sent as `{}`: it now has its type, message and causes
+- integers beyond 2^53 lost precision and are now strings, `NaN` and infinities are strings instead of `[unreadable]`
+- the client of `Init` ignored the global scope (user, tags, breadcrumbs) when logging through its own methods or the `slog` handler
+- standard library frames of a stack trace were marked as part of the application
+- the host name was only sent as `metadata.server_name`: it is now the `hostname` field of the log and `host.name` on spans
+- the README showed `logtide.ConfigureScope` and `logtide.PushScope`, which do not exist
+
+### Changed
+
+- errors are grouped by where they happened: stack frames are now sent innermost first, with each function named once (it was `pkg.pkg.Func`), so existing error groups are made anew once after the upgrade. `Stacktrace.Frames`, as event processors see it, keeps its order
+- at most 100 frames, the innermost, and 10 causes are recorded. An error that was its own cause made `CaptureError` loop for ever
+- new defaults: `MaxRetries` 30 (was 3), `RetryMaxBackoff` 10 s (was 60 s), `CircuitBreakerTimeout` 10 s (was 30 s), `RequestTimeout` 30 s (was `FlushTimeout`)
+- a negative `CircuitBreakerThreshold` or `MaxRetries` disables it (zero still means the default)
+- `ErrCircuitOpen` is no longer returned: nothing is dropped because the breaker is open
+
+### Added
+
+- `ClientOptions.Hostname` and `logtide.String`: the host name of logs and spans, where an empty string sends none. `ServerName` remains as its older name
+- `ClientOptions.MaxBufferSize`, `MaxBufferBytes`, `MaxBatchBytes` and `RequestTimeout`
+- `Client.Metrics()`, `Client.ResetMetrics()`, `otelexport.Metrics()` and `otelexport.ResetMetrics()`
+
+- `integrations/logtideai`: records calls to language models as OpenTelemetry spans with the `gen_ai.*` attributes, so LogTide shows them as conversations with tokens and cost
+- `logtideai.OpenAI(options)` and `logtideai.Anthropic(options)`: request middleware for the official `openai-go` and `anthropic-sdk-go` clients, streaming and tool runners included. The SDK does not depend on either client
+- `logtideai.StartCall` for other providers and for tool executions, `logtideai.WithConversation` to group the calls of one conversation
+- prompts, answers, tool arguments and error messages are not recorded unless `CaptureContent` is set
+- streams still open on `Client.Close` or on the shutdown of the `ConfigureTracing` provider are exported with what they received. `logtideai.EndOpenCalls()` does it for other providers
+- `Scope.SetTraceContextSampled` and `Scope.TraceSampled`: a scope keeps the sampled flag of its trace context
+
+### Fixed
+
+- `nethttp.Middleware` without a tracer provider keeps the sampled flag of an inbound `traceparent`, so AI calls under an unsampled trace are not recorded
+- `WrapTransport` sends flag `00` when the trace context comes only from a scope marked unsampled
+
 ## [1.1.0] - 2026-12-17
 
 ### Breaking

@@ -24,3 +24,10 @@ jobs:
         with:
           version: v2.16.0
           args: --timeout=5m
+
+      - name: Run golangci-lint on the AI client tests
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+          working-directory: integrations/logtideai/clienttest
+          args: --timeout=5m

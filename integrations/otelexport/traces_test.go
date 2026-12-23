@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -398,5 +399,95 @@ func TestPresetFillsScopeVersion(t *testing.T) {
 	s := cap.waitSpans(t, 1)[0]
 	if s.scopeName != "no-version" || s.scopeVersion != logtide.Version {
 		t.Errorf("scope = %q %q", s.scopeName, s.scopeVersion)
+	}
+}
+
+// Spans carry the host name of the client, on the resource.
+func TestSpansCarryTheHostName(t *testing.T) {
+	host, _ := os.Hostname()
+	for _, name := range []string{"", "web-9"} {
+		want := name
+		if want == "" {
+			want = host
+		}
+		c := newCapture(t)
+		integration := otelexport.New()
+		client, err := logtide.NewClient(logtide.ClientOptions{
+			DSN: c.dsn(), Service: "s", ServerName: name,
+			Integrations: func(d []logtide.Integration) []logtide.Integration { return append(d, integration) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(integration.Exporter()))
+		_, span := tp.Tracer("t").Start(context.Background(), "integration")
+		span.End()
+		_ = tp.Shutdown(context.Background())
+		client.Close()
+
+		preset, err := otelexport.ConfigureTracing(otelexport.TracingOptions{DSN: c.dsn(), Service: "s", SkipGlobal: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, span = preset.Tracer("t").Start(context.Background(), "preset")
+		span.End()
+		_ = preset.Shutdown(context.Background())
+
+		spans := c.spans()
+		if len(spans) != 2 || spans[0].res["host.name"] != want {
+			t.Fatalf("integration: %v", spans)
+		}
+		// without a client of Init, the preset knows only the system's name
+		if spans[1].res["host.name"] != host {
+			t.Errorf("preset: host.name %q, want %q", spans[1].res["host.name"], host)
+		}
+		for _, kv := range spans[0].span.Attributes {
+			if kv.Key == "host.name" {
+				t.Error("host.name is a span attribute")
+			}
+		}
+	}
+}
+
+func TestSpansFollowTheHostnameOption(t *testing.T) {
+	for _, want := range []string{"new-name", ""} {
+		c := newCapture(t)
+		integration := otelexport.New()
+		client, err := logtide.NewClient(logtide.ClientOptions{
+			DSN: c.dsn(), Service: "s", Hostname: logtide.String(want), ServerName: "old",
+			Integrations: func(d []logtide.Integration) []logtide.Integration { return append(d, integration) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(integration.Exporter()))
+		_, span := tp.Tracer("t").Start(context.Background(), "op")
+		span.End()
+		_ = tp.Shutdown(context.Background())
+		client.Close()
+		spans := c.spans()
+		if len(spans) != 1 {
+			t.Fatalf("%d spans", len(spans))
+		}
+		if got, present := spans[0].res["host.name"]; got != want || present != (want != "") {
+			t.Errorf("Hostname %q: host.name %q (present %v)", want, got, present)
+		}
+	}
+}
+
+// The preset takes it from the client of Init.
+func TestPresetFollowsTheHostnameOption(t *testing.T) {
+	c := newCapture(t)
+	logtide.Init(logtide.ClientOptions{DSN: c.dsn(), Service: "s", Hostname: logtide.String("")})
+	t.Cleanup(func() { logtide.Init(logtide.ClientOptions{Service: "s", Transport: logtide.NoopTransport{}}) })
+	tp, err := otelexport.ConfigureTracing(otelexport.TracingOptions{SkipGlobal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, span := tp.Tracer("t").Start(context.Background(), "op")
+	span.End()
+	_ = tp.Shutdown(context.Background())
+	if spans := c.spans(); len(spans) != 1 || spans[0].res["host.name"] != "" {
+		t.Errorf("%v", spans)
 	}
 }

@@ -52,11 +52,12 @@ func (e *Exporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpa
 	return e.exportSpans(ctx, spans)
 }
 
-// Shutdown implements sdktrace.SpanExporter.
+// Shutdown implements sdktrace.SpanExporter. It sends the buffered spans within
+// ctx; spans exported afterwards are dropped and counted.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
+	// the exporter is kept: closed, it counts what comes late
 	c, inner := e.client, e.otlp
-	e.otlp = nil
 	e.mu.Unlock()
 	var err error
 	if inner != nil {

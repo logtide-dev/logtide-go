@@ -27,6 +27,7 @@ type Scope struct {
 	maxBreadcrumbs  int
 	traceID         string
 	spanID          string
+	unsampled       bool // the flag of the trace context, false when unknown
 	eventProcessors []EventProcessor
 }
 
@@ -56,6 +57,7 @@ func (s *Scope) Clone() *Scope {
 		user:           s.user,
 		traceID:        s.traceID,
 		spanID:         s.spanID,
+		unsampled:      s.unsampled,
 		tags:           make(map[string]string, len(s.tags)),
 		metadata:       make(map[string]any, len(s.metadata)),
 		breadcrumbs:    make([]*Breadcrumb, len(s.breadcrumbs)),
@@ -94,12 +96,27 @@ func (s *Scope) SetUser(u User) {
 }
 
 // SetTraceContext pins a trace and span ID on this scope, overriding automatic
-// OTel extraction.
+// OTel extraction. The trace counts as sampled.
 func (s *Scope) SetTraceContext(traceID, spanID string) {
+	s.SetTraceContextSampled(traceID, spanID, true)
+}
+
+// SetTraceContextSampled is SetTraceContext for a context that says whether its
+// trace is sampled, such as an inbound traceparent.
+func (s *Scope) SetTraceContextSampled(traceID, spanID string, sampled bool) {
 	s.mu.Lock()
 	s.traceID = traceID
 	s.spanID = spanID
+	s.unsampled = !sampled
 	s.mu.Unlock()
+}
+
+// TraceSampled reports whether the pinned trace context is sampled. It is true
+// unless the context was set as unsampled.
+func (s *Scope) TraceSampled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.unsampled
 }
 
 // AddBreadcrumb appends a breadcrumb, evicting the oldest entry when at capacity.

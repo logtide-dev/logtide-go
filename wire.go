@@ -2,13 +2,14 @@ package logtide
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 )
 
 // The ingest endpoint (POST /api/v1/ingest) validates every log against a
 // strict schema accepting only: time, service, level, message, metadata,
-// trace_id, span_id, session_id. Unknown top-level fields are silently
+// trace_id, span_id, session_id, hostname. Unknown top-level fields are silently
 // dropped server-side, so SDK-level fields (event_id, tags, breadcrumbs,
 // errors, release, environment, server_name) must travel inside metadata.
 // Exceptions use the backend's StructuredException contract
@@ -23,7 +24,11 @@ type wireLogEntry struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 	TraceID  string         `json:"trace_id,omitempty"`
 	SpanID   string         `json:"span_id,omitempty"`
+	Hostname string         `json:"hostname,omitempty"`
 }
+
+// maxHostname is the longest host name the server accepts.
+const maxHostname = 255
 
 // structuredException mirrors the backend's StructuredException type.
 type structuredException struct {
@@ -54,6 +59,9 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 		TraceID: e.TraceID,
 		SpanID:  e.SpanID,
 	}
+	if w.Hostname = e.ServerName; len(w.Hostname) > maxHostname {
+		w.Hostname = strings.ToValidUTF8(w.Hostname[:maxHostname], "")
+	}
 	// A zero timestamp is omitted so the backend defaults to ingestion time.
 	if !e.Timestamp.IsZero() {
 		w.Time = e.Timestamp.UTC().Format(time.RFC3339Nano)
@@ -79,7 +87,7 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 		md["tags"] = e.Tags
 	}
 	if len(e.Breadcrumbs) > 0 {
-		md["breadcrumbs"] = e.Breadcrumbs
+		md["breadcrumbs"] = readableCrumbs(e.Breadcrumbs)
 	}
 	if len(e.Errors) > 0 {
 		// Caller-provided metadata.exception wins over the SDK chain.
@@ -91,7 +99,7 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 	if _, ok := md["sdk"]; !ok {
 		md["sdk"] = map[string]string{"name": "logtide-go", "version": sdkVersion}
 	}
-	w.Metadata = md
+	w.Metadata = readableMetadata(md)
 
 	return json.Marshal(w)
 }
@@ -107,6 +115,7 @@ func (e *LogEntry) UnmarshalJSON(data []byte) error {
 		Metadata map[string]json.RawMessage `json:"metadata"`
 		TraceID  string                     `json:"trace_id"`
 		SpanID   string                     `json:"span_id"`
+		Hostname string                     `json:"hostname"`
 	}
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
@@ -118,6 +127,8 @@ func (e *LogEntry) UnmarshalJSON(data []byte) error {
 		Message: w.Message,
 		TraceID: w.TraceID,
 		SpanID:  w.SpanID,
+
+		ServerName: w.Hostname,
 	}
 	if w.Time != "" {
 		if t, err := time.Parse(time.RFC3339Nano, w.Time); err == nil {
@@ -167,8 +178,10 @@ func (e *LogEntry) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// toStructuredException converts an error chain (outermost first, as built
-// by extractExceptions) into the backend's nested cause representation.
+// toStructuredException converts an error chain (the outermost error first, as
+// built by extractExceptions) into the backend's nested cause representation.
+// The frames are sent innermost first, the reverse of Stacktrace.Frames, and no
+// more than the innermost maxFrames: the server groups errors by the first ones.
 func toStructuredException(chain []Exception) *structuredException {
 	var root *structuredException
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -180,9 +193,10 @@ func toStructuredException(chain []Exception) *structuredException {
 			Cause:    root,
 		}
 		if ex.Stacktrace != nil {
-			node.Stacktrace = make([]structuredFrame, 0, len(ex.Stacktrace.Frames))
-			for _, f := range ex.Stacktrace.Frames {
-				node.Stacktrace = append(node.Stacktrace, toStructuredFrame(f))
+			frames := ex.Stacktrace.Frames
+			node.Stacktrace = make([]structuredFrame, 0, min(len(frames), maxFrames))
+			for j := len(frames) - 1; j >= 0 && len(node.Stacktrace) < maxFrames; j-- {
+				node.Stacktrace = append(node.Stacktrace, toStructuredFrame(frames[j]))
 			}
 		}
 		root = node
@@ -195,7 +209,9 @@ func toStructuredFrame(f Frame) structuredFrame {
 		Function: f.Function,
 		Line:     f.Lineno,
 	}
-	if f.Module != "" {
+	// the runtime's names are qualified already; one built by hand may not be
+	short := f.Module != "" && !strings.HasPrefix(f.Function, f.Module+".")
+	if short {
 		sf.Function = f.Module + "." + f.Function
 	}
 	if f.AbsPath != "" {
@@ -204,7 +220,10 @@ func toStructuredFrame(f Frame) structuredFrame {
 		sf.File = f.Filename
 	}
 
-	md := make(map[string]any, 3)
+	md := make(map[string]any, 4)
+	if short {
+		md["function"] = f.Function
+	}
 	if f.Module != "" {
 		md["module"] = f.Module
 	}
@@ -216,8 +235,8 @@ func toStructuredFrame(f Frame) structuredFrame {
 	return sf
 }
 
-// fromStructuredException flattens the nested cause chain back into the
-// outermost-first slice used by the SDK.
+// fromStructuredException flattens the nested cause chain back into the slice
+// used by the SDK, with the frames in the order of Stacktrace again.
 func fromStructuredException(se *structuredException) []Exception {
 	var out []Exception
 	for cur := se; cur != nil; cur = cur.Cause {
@@ -227,6 +246,7 @@ func fromStructuredException(se *structuredException) []Exception {
 			for _, sf := range cur.Stacktrace {
 				frames = append(frames, fromStructuredFrame(sf))
 			}
+			slices.Reverse(frames)
 			ex.Stacktrace = &Stacktrace{Frames: frames}
 		}
 		out = append(out, ex)
@@ -238,7 +258,9 @@ func fromStructuredFrame(sf structuredFrame) Frame {
 	f := Frame{Lineno: sf.Line, Function: sf.Function}
 	if m, ok := sf.Metadata["module"].(string); ok && m != "" {
 		f.Module = m
-		f.Function = strings.TrimPrefix(sf.Function, m+".")
+	}
+	if short, ok := sf.Metadata["function"].(string); ok && short != "" {
+		f.Function = short
 	}
 	if fn, ok := sf.Metadata["filename"].(string); ok && fn != "" {
 		f.Filename = fn

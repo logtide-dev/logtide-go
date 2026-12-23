@@ -30,8 +30,13 @@ type ClientOptions struct {
 	// Environment is the deployment environment ("production", "staging", …).
 	Environment string
 
-	// ServerName overrides the hostname attached to every log entry.
-	// Defaults to os.Hostname().
+	// Hostname is the host name of the logs (hostname) and of the spans
+	// (host.name). Nil means the system's name, or ServerName when that is set;
+	// an empty string sends none. Set it with logtide.String.
+	Hostname *string
+
+	// ServerName is the older name of Hostname and still works. Hostname wins
+	// when both are set.
 	ServerName string
 
 	// Debug enables verbose SDK-internal logging to DebugWriter.
@@ -75,7 +80,8 @@ type ClientOptions struct {
 	// HTTPClient overrides the net/http.Client used by the default HTTPTransport.
 	HTTPClient *http.Client
 
-	// BatchSize is the maximum number of entries per HTTP batch.
+	// BatchSize is the number of entries of one request, at most 1000: a batch
+	// that full is sent without waiting.
 	// Default: 100.
 	BatchSize int
 
@@ -83,30 +89,51 @@ type ClientOptions struct {
 	// Default: 5s.
 	FlushInterval time.Duration
 
-	// FlushTimeout is used for the final Flush on Close and as the Init
-	// return value deadline.
+	// FlushTimeout bounds Close, the Init return value and a Flush whose
+	// context has no deadline.
 	// Default: 10s.
 	FlushTimeout time.Duration
 
-	// MaxRetries for the default HTTPTransport.
-	// Default: 3.
+	// MaxBufferSize is the most entries held while they cannot be sent; past
+	// it the oldest are dropped.
+	// Default: 20000.
+	MaxBufferSize int
+
+	// MaxBufferBytes is the same limit in bytes of serialised entries.
+	// Default: 16 MiB.
+	MaxBufferBytes int
+
+	// MaxBatchBytes is the most bytes of one request body.
+	// Default: 5 MiB.
+	MaxBatchBytes int
+
+	// RequestTimeout bounds every request, connection and response.
+	// Default: 30s.
+	RequestTimeout time.Duration
+
+	// MaxRetries is how many times a failed batch is sent again before it is
+	// dropped. A negative value disables retries.
+	// Default: 30, about five minutes of outage.
 	MaxRetries int
 
-	// RetryMinBackoff for the default HTTPTransport.
+	// RetryMinBackoff is the pause after the first failed request; it doubles
+	// with each further one.
 	// Default: 1s.
 	RetryMinBackoff time.Duration
 
-	// RetryMaxBackoff for the default HTTPTransport.
-	// Default: 60s.
+	// RetryMaxBackoff caps that pause. A Retry-After from the server replaces
+	// it, up to 5 minutes.
+	// Default: 10s.
 	RetryMaxBackoff time.Duration
 
 	// CircuitBreakerThreshold is the consecutive-failure count before the
-	// circuit opens. Set to 0 to disable.
+	// circuit opens. A negative value disables it.
 	// Default: 5.
 	CircuitBreakerThreshold int
 
-	// CircuitBreakerTimeout is the recovery probe interval.
-	// Default: 30s.
+	// CircuitBreakerTimeout is how long an open circuit sends nothing. Entries
+	// are kept meanwhile.
+	// Default: 10s.
 	CircuitBreakerTimeout time.Duration
 
 	// Tags are key-value pairs applied to every log entry.
@@ -117,6 +144,10 @@ type ClientOptions struct {
 // such as AttachStacktrace to distinguish an explicit false from the zero value.
 func Bool(v bool) *bool { return &v }
 
+// String returns a pointer to v, for pointer-string fields such as Hostname,
+// where an explicit empty string differs from not set.
+func String(v string) *string { return &v }
+
 // NewClientOptions returns ClientOptions pre-filled with safe defaults.
 func NewClientOptions() ClientOptions {
 	return ClientOptions{
@@ -126,10 +157,14 @@ func NewClientOptions() ClientOptions {
 		BatchSize:               100,
 		FlushInterval:           5 * time.Second,
 		FlushTimeout:            10 * time.Second,
-		MaxRetries:              3,
+		MaxBufferSize:           20000,
+		MaxBufferBytes:          16 << 20,
+		MaxBatchBytes:           5 << 20,
+		RequestTimeout:          30 * time.Second,
+		MaxRetries:              30,
 		RetryMinBackoff:         1 * time.Second,
-		RetryMaxBackoff:         60 * time.Second,
+		RetryMaxBackoff:         10 * time.Second,
 		CircuitBreakerThreshold: 5,
-		CircuitBreakerTimeout:   30 * time.Second,
+		CircuitBreakerTimeout:   10 * time.Second,
 	}
 }

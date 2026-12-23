@@ -6,9 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"time"
@@ -84,14 +82,9 @@ func New(apiKey string, opts Options) *Client {
 	}
 }
 
-// Post sends a JSON-encoded POST request to url and returns the raw response.
-// The caller is responsible for closing resp.Body.
-func (c *Client) Post(ctx context.Context, url string, payload any) (*http.Response, error) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("httpclient: marshal payload: %w", err)
-	}
-
+// Post sends a JSON body to url and returns the raw response. The caller is
+// responsible for closing resp.Body.
+func (c *Client) Post(ctx context.Context, url string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("httpclient: create request: %w", err)
@@ -106,14 +99,4 @@ func (c *Client) Post(ctx context.Context, url string, payload any) (*http.Respo
 		return nil, fmt.Errorf("httpclient: send request: %w", err)
 	}
 	return resp, nil
-}
-
-// ReadBody reads and closes the response body, returning it as a string.
-func ReadBody(resp *http.Response) (string, error) {
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("httpclient: read body: %w", err)
-	}
-	return string(body), nil
 }

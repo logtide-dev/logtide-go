@@ -112,9 +112,12 @@ func mergeTags(base, override map[string]string) map[string]string {
 
 // --- Server name helper ---
 
-func resolveServerName(override string) string {
-	if override != "" {
-		return override
+func resolveHostname(opts ClientOptions) string {
+	if opts.Hostname != nil {
+		return *opts.Hostname
+	}
+	if opts.ServerName != "" {
+		return opts.ServerName
 	}
 	host, err := os.Hostname()
 	if err != nil {

@@ -3,6 +3,7 @@ package logtide
 import (
 	"fmt"
 	"net/url"
+	"strings"
 )
 
 // DSN holds the parsed components of a LogTide Data Source Name.
@@ -35,10 +36,8 @@ func ParseDSN(rawDSN string) (*DSN, error) {
 		return nil, fmt.Errorf("%w: missing API key in userinfo (expected https://apikey@host)", ErrInvalidDSN)
 	}
 
-	path := u.Path
-	if path == "/" {
-		path = ""
-	}
+	// a URL that already ends in the endpoint must not get it twice
+	path := strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/api/v1/ingest")
 
 	return &DSN{
 		APIKey: u.User.Username(),

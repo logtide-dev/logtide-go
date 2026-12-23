@@ -22,9 +22,11 @@
 - **Leveled logging** — Debug, Info, Warn, Error, Critical, CaptureError
 - **Hub / Scope model** — per-request context isolation with breadcrumbs, tags, and user metadata
 - **Automatic batching** — configurable batch size and flush interval
+- **Delivery through outages**: logs and spans are kept, in order and within limits, until the server is back
 - **Retry with backoff** — exponential backoff with jitter
 - **Circuit breaker** — prevents cascading failures
 - **OpenTelemetry** — trace/span IDs extracted automatically; span and metric exporters included
+- **AI calls**: OpenAI, Anthropic and other model calls recorded with conversations, tokens and errors
 - **log/slog handler** — route existing `slog` logging to LogTide with no code changes
 - **net/http middleware** — per-request scope isolation out of the box
 - **Thread-safe** — safe for concurrent use
@@ -107,15 +109,20 @@ opts.DSN                    = "https://lp_abc@api.logtide.dev"
 opts.Service                = "my-service"       // required
 opts.Release                = "v1.2.3"
 opts.Environment            = "production"
+opts.Hostname               = logtide.String("web-1") // default: the system's name, "" sends none
 opts.Tags                   = map[string]string{"region": "eu-west-1"}
-opts.BatchSize              = 100                // entries per HTTP batch
+opts.BatchSize              = 100                // entries per request, at most 1000
 opts.FlushInterval          = 5 * time.Second
 opts.FlushTimeout           = 10 * time.Second
-opts.MaxRetries             = 3
+opts.MaxBufferSize          = 20000              // entries kept while they cannot be sent
+opts.MaxBufferBytes         = 16 << 20
+opts.MaxBatchBytes          = 5 << 20            // per request
+opts.RequestTimeout         = 30 * time.Second
+opts.MaxRetries             = 30                 // about five minutes of outage
 opts.RetryMinBackoff        = 1 * time.Second
-opts.RetryMaxBackoff        = 60 * time.Second
-opts.CircuitBreakerThreshold = 5               // consecutive failures before open
-opts.CircuitBreakerTimeout  = 30 * time.Second
+opts.RetryMaxBackoff        = 10 * time.Second
+opts.CircuitBreakerThreshold = 5               // consecutive failures before open, negative disables
+opts.CircuitBreakerTimeout  = 10 * time.Second
 opts.AttachStacktrace       = logtide.Bool(true)
 ```
 
@@ -147,28 +154,38 @@ if err := doSomething(); err != nil {
 The Hub/Scope model lets you attach contextual data (tags, breadcrumbs, user info, trace context) to all log entries within a logical unit of work.
 
 ```go
-// Configure the global scope
-logtide.ConfigureScope(func(s *logtide.Scope) {
+// The global scope applies to every entry of the client created by Init, from
+// the package functions and from the client itself
+logtide.CurrentHub().ConfigureScope(func(s *logtide.Scope) {
     s.SetTag("region", "eu-west-1")
     s.SetUser(logtide.User{ID: "u123", Email: "alice@example.com"})
 })
 
-// Per-request isolation via PushScope / PopScope
-logtide.PushScope()
-defer logtide.PopScope()
+// A unit of work of its own: a copy of the hub, carried by the context
+hub := logtide.CurrentHub().Clone()
+ctx = logtide.SetHubOnContext(ctx, hub)
 
-logtide.ConfigureScope(func(s *logtide.Scope) {
+hub.ConfigureScope(func(s *logtide.Scope) {
     s.SetTag("request_id", requestID)
     s.AddBreadcrumb(&logtide.Breadcrumb{
         Category: "auth",
         Message:  "user authenticated",
         Level:    logtide.LevelInfo,
-        Timestamp: time.Now(),
     }, nil)
 })
 
 logtide.Info(ctx, "processing order", nil) // includes request_id tag + breadcrumb
 ```
+
+A client you create yourself with `NewClient` has no global scope: pass one with
+`logtide.WithScope(ctx, scope)` or a hub with `logtide.SetHubOnContext`.
+
+In metadata, an `error` is recorded with its type, message and causes, integers
+beyond 2^53 as strings, and `NaN` and infinities as the strings `"NaN"`,
+`"Infinity"` and `"-Infinity"`. Fields inside your own structs follow the rules
+of `encoding/json`. Every entry carries the host name (`Hostname`, by default
+the system's), and spans have it as `host.name`. `ServerName`, the older name of
+the option, still works; `Hostname` wins when both are set.
 
 ---
 
@@ -322,6 +339,121 @@ them.
 
 ---
 
+## AI calls
+
+`integrations/logtideai` records calls to language models as spans, so LogTide
+shows them as conversations with tokens and cost. It plugs into the request
+middleware of the official [openai-go](https://github.com/openai/openai-go) and
+[anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go) clients.
+This SDK does not depend on either: add the one you use.
+
+Spans go to the global OpenTelemetry tracer provider, so set up tracing first
+(see [One-call setup](#one-call-setup)). `logtide.Init` alone records nothing
+here, and without a provider the clients behave as if the middleware was not
+there.
+
+> **Anthropic users: keep `option.WithoutOpenTelemetry()` on the client.**
+> From 1.81 `anthropic-sdk-go` starts spans of its own whenever a tracer
+> provider is registered, so without that option every call appears twice and
+> its tokens are counted twice.
+
+```go
+import (
+    "github.com/anthropics/anthropic-sdk-go"
+    anthropicoption "github.com/anthropics/anthropic-sdk-go/option"
+    "github.com/openai/openai-go/v3"
+    openaioption "github.com/openai/openai-go/v3/option"
+
+    "github.com/logtide-dev/logtide-sdk-go/integrations/logtideai"
+)
+
+openaiClient := openai.NewClient(
+    openaioption.WithMiddleware(logtideai.OpenAI(logtideai.Options{})))
+
+anthropicClient := anthropic.NewClient(
+    anthropicoption.WithoutOpenTelemetry(), // required, see above
+    anthropicoption.WithMiddleware(logtideai.Anthropic(logtideai.Options{})))
+
+ctx = logtideai.WithConversation(ctx, ticketID)
+stream := openaiClient.Chat.Completions.NewStreaming(ctx, params)
+defer stream.Close()
+for stream.Next() {
+    // ...
+}
+```
+
+Recorded calls are chat completions, responses and embeddings for OpenAI, and
+messages (beta included) for Anthropic, with the tool runners. A span is a child
+of the span in the context you pass to the call.
+
+Options:
+
+```go
+logtideai.Options{
+    CaptureContent: false,  // default: no prompts, answers, tool arguments or error messages
+    ConversationID: "abc",  // for every call of the client; WithConversation wins
+    Provider:       "groq", // for OpenAI or Anthropic compatible providers
+    TracerProvider: nil,    // default: the global one
+}
+```
+
+With `CaptureContent: true` messages and system instructions are recorded in the
+OpenTelemetry GenAI shape. Images, audio and documents are replaced by their type
+and size, and the URLs of files, images and links given as message or tool result
+parts are removed, and resources embedded in MCP tool results become their type
+and size. A URL written inside ordinary text stays. Each attribute is kept under
+10 240 characters:
+the oldest messages are dropped first, then long strings are shortened.
+
+`gen_ai.usage.input_tokens` is always all input tokens, cached ones included,
+also for Anthropic, which counts them apart. Streaming options are never added
+for you: to get token counts on OpenAI chat streams set
+`StreamOptions.IncludeUsage`.
+
+Other providers, and the tools your code runs for a model, are recorded by hand:
+
+```go
+ctx, call := logtideai.StartCall(ctx, logtideai.CallInfo{Provider: "mistral", Model: "mistral-large-latest"})
+defer call.End()
+
+answer, err := askMistral(ctx, question)
+if err != nil {
+    call.RecordError(err)
+    return err
+}
+call.RecordResponse(logtideai.Response{Model: answer.Model, ID: answer.ID, FinishReasons: []string{"stop"}})
+call.RecordUsage(logtideai.Usage{
+    InputTokens:  logtideai.Int(answer.PromptTokens), // cached tokens included
+    OutputTokens: logtideai.Int(answer.CompletionTokens),
+})
+
+_, tool := logtideai.StartCall(ctx, logtideai.CallInfo{Operation: "execute_tool", ToolName: "get_order"})
+defer tool.End()
+```
+
+Good to know:
+
+- A call the client retries shows one span per attempt, because the middleware
+  runs inside the client's retry loop. Only the attempt that succeeds carries
+  tokens, and `http.request.resend_count` is set from the second attempt on (1,
+  2, ...). It is read from the client's `X-Stainless-Retry-Count` header, so it
+  is missing if you remove or override that header.
+- A stream span ends when the stream delivers its last event, fails, is closed or
+  its context is cancelled. A stream still open when the SDK is closed is exported
+  with what it received, ending at its last byte. At most 1000 calls can be open,
+  older ones are dropped.
+- **Close before you exit.** Go has no exit hook. `tp.Shutdown` of the provider
+  from `ConfigureTracing` ends the open calls and sends them; `client.Close()`
+  ends them too, so call it before `tp.Shutdown`. With a `TracerProvider` of your
+  own, call `logtideai.EndOpenCalls()` before shutting it down.
+- Add the Anthropic middleware before a Bedrock or Vertex option, which rewrite
+  the request path. These platforms are not tested.
+- Not recorded: the legacy completions endpoint, the Assistants, Realtime and
+  WebSocket APIs, batches, managed agent sessions, and reading back a background
+  response.
+
+---
+
 ## log/slog handler
 
 Route existing `log/slog` logging through LogTide without changing call sites.
@@ -353,7 +485,37 @@ Pass `&logtideslog.Options{Level: slog.LevelDebug}` to change the minimum level
 
 ---
 
+## Delivery
+
+Capture never waits for the network. One goroutine sends the entries, oldest
+first, one request at a time.
+
+- While the server is unreachable, or answers `408`, `429` or `5xx`, entries are
+  kept and sent again after a growing pause (`Retry-After` is honoured). Past
+  `MaxBufferSize` or `MaxBufferBytes` the oldest are dropped.
+- A batch refused with `400` or `413` is split until the entry at fault is found,
+  and only that one is dropped. After two batches in a row are refused in full,
+  the next ones are tried once and dropped, until one is accepted. `401`, `403`
+  and other `4xx` drop the batch.
+- A value that cannot be serialised is replaced, and an entry over 100 KiB has
+  its largest metadata values trimmed (`_truncated`).
+- Delivery is at least once: a request given up on may have been stored.
+
+`client.Metrics()` reports what was sent, dropped and retried for logs, and
+`otelexport.Metrics()` for spans.
+
+Spans exported by `otelexport` follow the same rules. `tp.ForceFlush` returns an
+error while the server is not answering: the spans stay buffered and are sent
+later, or by `tp.Shutdown`.
+
+---
+
 ## Flush & shutdown
+
+Go has no exit hook: entries still buffered when the process ends are lost, so
+`defer` the flush function, `client.Close()` and `tp.Shutdown`. This matters most
+for command line tools and short-lived jobs, and `os.Exit` or `log.Fatal` skip
+deferred calls.
 
 ```go
 // Flush with deadline

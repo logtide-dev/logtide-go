@@ -205,3 +205,21 @@ func TestIntegrationName(t *testing.T) {
 		t.Errorf("Name() = %q, want net/http", i.Name())
 	}
 }
+
+// The sampled flag of an inbound traceparent stays with the scope.
+func TestMiddlewareKeepsSampledFlag(t *testing.T) {
+	client := newTestClient(t)
+	for flag, sampled := range map[string]bool{"00": false, "01": true} {
+		var got bool
+		handler := lnethttp.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = logtide.GetHubFromContext(r.Context()).Scope().TraceSampled()
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-"+flag)
+		req = req.WithContext(logtide.SetHubOnContext(req.Context(), logtide.NewHub(client, nil)))
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		if got != sampled {
+			t.Errorf("flag %s: sampled = %v", flag, got)
+		}
+	}
+}

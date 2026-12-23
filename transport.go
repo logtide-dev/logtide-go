@@ -1,15 +1,14 @@
 package logtide
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 
-	"github.com/logtide-dev/logtide-sdk-go/internal/batch"
-	"github.com/logtide-dev/logtide-sdk-go/internal/circuitbreaker"
+	"github.com/logtide-dev/logtide-sdk-go/internal/delivery"
 	"github.com/logtide-dev/logtide-sdk-go/internal/httpclient"
-	"github.com/logtide-dev/logtide-sdk-go/internal/retry"
 )
 
 // drainAndClose drains and closes a response body so the underlying TCP
@@ -40,100 +39,97 @@ func (NoopTransport) Send(*LogEntry)              {}
 func (NoopTransport) Flush(context.Context) bool  { return true }
 func (NoopTransport) Close()                      {}
 
-// HTTPTransport is the default Transport. It buffers entries via an internal
-// batch engine and delivers them in batches to the LogTide ingest endpoint
-// using exponential-backoff retry and a circuit breaker.
+// HTTPTransport is the default Transport. It buffers entries and delivers them
+// in batches to the LogTide ingest endpoint from one goroutine, keeping them
+// while the server is away.
 type HTTPTransport struct {
-	batch *batch.Batch[LogEntry]
+	queue *delivery.Queue[[]byte]
+	stats *delivery.Stats
 	debug io.Writer
 }
+
+const (
+	bodyStart = `{"logs":[`
+	bodyEnd   = `]}`
+)
 
 // newHTTPTransport constructs an HTTPTransport from the resolved DSN and options.
 // It is called by NewClient.
 func newHTTPTransport(dsn *DSN, opts ClientOptions) *HTTPTransport {
-	retryConfig := retry.Config{
-		MaxRetries: opts.MaxRetries,
-		MinBackoff: opts.RetryMinBackoff,
-		MaxBackoff: opts.RetryMaxBackoff,
-	}
-
-	cb := circuitbreaker.New(opts.CircuitBreakerThreshold, opts.CircuitBreakerTimeout)
-
-	hcOpts := httpclient.Options{
-		Timeout: opts.FlushTimeout,
+	hc := httpclient.New(dsn.APIKey, httpclient.Options{
+		Timeout: opts.RequestTimeout,
 		Version: sdkVersion,
 		Inner:   opts.HTTPClient, // nil means build a default client
-	}
-	hc := httpclient.New(dsn.APIKey, hcOpts)
-
+	})
+	t := &HTTPTransport{stats: &delivery.Stats{}, debug: opts.DebugWriter}
 	ingestURL := dsn.IngestURL()
-	debugWriter := opts.DebugWriter
+	// a new client says it again
+	delivery.ForgetRefusal(dsn.APIKey)
 
-	flushFn := func(ctx context.Context, entries []LogEntry) error {
-		if err := cb.Allow(); err != nil {
-			logDebug(debugWriter, "circuit breaker open, dropping %d entries", len(entries))
-			return ErrCircuitOpen
-		}
-
-		req := ingestRequest{Logs: entries}
-		resp, err := retry.Do(ctx, retryConfig, func(ctx context.Context) (*http.Response, error) {
-			return hc.Post(ctx, ingestURL, req)
-		})
-
+	send := func(ctx context.Context, entries [][]byte) delivery.Result {
+		body := append([]byte(bodyStart), bytes.Join(entries, []byte(","))...)
+		body = append(body, bodyEnd...)
+		// never compressed: the log route does not inflate a body. MaxBatchBytes
+		// keeps it under what the server accepts.
+		resp, err := hc.Post(ctx, ingestURL, body)
 		if err != nil {
-			cb.RecordFailure()
-			logDebug(debugWriter, "send failed: %v", err)
-			return fmt.Errorf("logtide: send batch: %w", err)
+			logDebug(t.debug, "send failed: %v", err)
+			return delivery.Result{Outcome: delivery.Retry}
 		}
-		if resp == nil {
-			cb.RecordFailure()
-			return fmt.Errorf("logtide: send batch: nil response")
-		}
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			cb.RecordFailure()
-			body, _ := httpclient.ReadBody(resp)
-			httpErr := &HTTPError{
-				StatusCode: resp.StatusCode,
-				Message:    fmt.Sprintf("unexpected status %d", resp.StatusCode),
-				Body:       body,
+		defer drainAndClose(resp.Body)
+		result := delivery.Status(resp.StatusCode, resp.Header)
+		switch {
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			if delivery.FirstRefusal(dsn.APIKey) {
+				logDebug(t.debug, "the server refused the API key (status %d): what it refuses is dropped", resp.StatusCode)
 			}
-			logDebug(debugWriter, "ingest error: %v", httpErr)
-			return httpErr
+		case result.Outcome != delivery.Delivered:
+			logDebug(t.debug, "ingest error: status %d", resp.StatusCode)
 		}
-
-		cb.RecordSuccess()
-		drainAndClose(resp.Body)
-		return nil
+		return result
 	}
 
-	b := batch.New(batch.Options{
-		MaxSize:       opts.BatchSize,
-		FlushInterval: opts.FlushInterval,
+	t.queue = delivery.New(delivery.Config[[]byte]{
+		Send:          send,
+		BatchSize:     opts.BatchSize,
+		MaxItems:      opts.MaxBufferSize,
+		MaxBytes:      opts.MaxBufferBytes,
+		MaxBatchBytes: opts.MaxBatchBytes - len(bodyStart) - len(bodyEnd),
+		MaxRetries:    opts.MaxRetries,
+		Threshold:     opts.CircuitBreakerThreshold,
+		RetryDelay:    opts.RetryMinBackoff,
+		MaxDelay:      opts.RetryMaxBackoff,
+		Reset:         opts.CircuitBreakerTimeout,
+		Interval:      opts.FlushInterval,
+		Timeout:       opts.RequestTimeout,
 		FlushTimeout:  opts.FlushTimeout,
-	}, flushFn)
-
-	return &HTTPTransport{
-		batch: b,
-		debug: debugWriter,
-	}
+		Stats:         t.stats,
+		Logf:          func(format string, args ...any) { logDebug(t.debug, format, args...) },
+	})
+	return t
 }
 
-// Send implements Transport. It is non-blocking.
+// Send implements Transport. It serialises the entry and never waits for the
+// network.
 func (t *HTTPTransport) Send(entry *LogEntry) {
-	if err := t.batch.Add(*entry); err != nil {
-		logDebug(t.debug, "dropped entry (batch stopped): %v", err)
+	data, err := encodeEntry(entry)
+	if err != nil {
+		t.stats.Drop(1)
+		logDebug(t.debug, "dropped an entry that cannot be serialised: %v", err)
+		return
 	}
+	// one byte for the comma that joins it to the next
+	t.queue.Add(data, len(data)+1)
 }
 
 // Flush implements Transport.
 func (t *HTTPTransport) Flush(ctx context.Context) bool {
-	return t.batch.Flush(ctx) == nil
+	return t.queue.Flush(ctx)
 }
 
 // Close implements Transport.
 func (t *HTTPTransport) Close() {
-	_ = t.batch.Stop()
+	t.queue.Close(context.Background())
 }
 
 func logDebug(w io.Writer, format string, args ...any) {

@@ -5,17 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	logtide "github.com/logtide-dev/logtide-sdk-go"
+	"github.com/logtide-dev/logtide-sdk-go/internal/closing"
 )
 
 // TracesPath is the OTLP/HTTP traces endpoint of a LogTide instance.
@@ -28,19 +29,6 @@ const scopeName = "logtide-go"
 // tracesEndpoint returns the OTLP traces URL for a parsed DSN.
 func tracesEndpoint(d *logtide.DSN) string {
 	return d.Scheme + "://" + d.Host + d.Path + TracesPath
-}
-
-// newOTLPExporter builds the official OTLP/HTTP trace exporter pointed at a
-// LogTide instance.
-func newOTLPExporter(endpoint, apiKey string, hc *http.Client) (sdktrace.SpanExporter, error) {
-	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpointURL(endpoint),
-		otlptracehttp.WithHeaders(map[string]string{"X-API-Key": apiKey}),
-	}
-	if hc != nil {
-		opts = append(opts, otlptracehttp.WithHTTPClient(hc))
-	}
-	return otlptracehttp.New(context.Background(), opts...)
 }
 
 // exportSpans sends spans through the lazily built OTLP exporter.
@@ -81,7 +69,7 @@ func (e *Exporter) inner() (sdktrace.SpanExporter, *logtide.Client) {
 	if err != nil {
 		return nil, e.client
 	}
-	exp, err := newOTLPExporter(tracesEndpoint(d), d.APIKey, o.HTTPClient)
+	exp, err := newOTLPExporter(tracesEndpoint(d), d.APIKey, o)
 	if err != nil {
 		return nil, e.client
 	}
@@ -172,6 +160,7 @@ func (e *Exporter) mergeResource(in *resource.Resource, o logtide.ClientOptions)
 	add("service.name", o.Service)
 	add("service.version", o.Release)
 	add("deployment.environment", o.Environment)
+	add("host.name", hostName(o))
 	schema := ""
 	if in != nil {
 		schema = in.SchemaURL()
@@ -179,6 +168,33 @@ func (e *Exporter) mergeResource(in *resource.Resource, o logtide.ClientOptions)
 	out := resource.NewWithAttributes(schema, attrs...)
 	e.lastIn, e.lastOut = in, out
 	return out
+}
+
+// closer finishes what the SDK still has open when the provider shuts down.
+type closer struct{}
+
+func (closer) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (closer) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (closer) ForceFlush(context.Context) error                { return nil }
+func (closer) Shutdown(context.Context) error {
+	closing.Run()
+	return nil
+}
+
+// hostName is the host.name of the spans, by the rules of the client's Hostname
+// and ServerName options; empty means none.
+func hostName(o logtide.ClientOptions) string {
+	if o.Hostname != nil {
+		return *o.Hostname
+	}
+	if o.ServerName != "" {
+		return o.ServerName
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // TracingOptions configures ConfigureTracing.
@@ -253,6 +269,13 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 		}
 	}
 
+	// the buffer takes its limits from the client of logtide.Init, if any
+	limits := logtide.NewClientOptions()
+	if c := logtide.CurrentHub().Client(); c != nil {
+		limits = c.Options()
+	}
+	limits.HTTPClient = opts.HTTPClient
+
 	var endpoint, key string
 	switch {
 	case opts.DSN != "":
@@ -277,7 +300,7 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 		}
 	}
 
-	exp, err := newOTLPExporter(endpoint, key, opts.HTTPClient)
+	exp, err := newOTLPExporter(endpoint, key, limits)
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +312,16 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 	if opts.Environment != "" {
 		attrs = append(attrs, attribute.String("deployment.environment", opts.Environment))
 	}
+	var client logtide.ClientOptions
+	if c := logtide.CurrentHub().Client(); c != nil {
+		client = c.Options()
+	}
+	// a host.name the environment already gives the resource is kept
+	if _, set := resource.Default().Set().Value("host.name"); !set {
+		if host := hostName(client); host != "" {
+			attrs = append(attrs, attribute.String("host.name", host))
+		}
+	}
 	res, err := resource.Merge(resource.Default(), resource.NewSchemaless(attrs...))
 	if err != nil {
 		res = resource.NewSchemaless(attrs...)
@@ -297,6 +330,8 @@ func ConfigureTracing(opts TracingOptions) (*sdktrace.TracerProvider, error) {
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(NewSampler(rate)),
+		// before the batcher: what it ends on shutdown is still exported
+		sdktrace.WithSpanProcessor(closer{}),
 		sdktrace.WithBatcher(scopeFiller{exp}),
 	)
 	if !opts.SkipGlobal {

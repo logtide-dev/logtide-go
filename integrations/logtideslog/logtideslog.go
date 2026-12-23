@@ -16,6 +16,7 @@ package logtideslog
 import (
 	"context"
 	"log/slog"
+	"strings"
 
 	logtide "github.com/logtide-dev/logtide-sdk-go"
 )
@@ -148,6 +149,22 @@ func groupTarget(metadata map[string]any, groups []string) map[string]any {
 	return target
 }
 
+// withoutLogging drops the frames of log/slog itself from the inner end of the
+// stacks, so that the line that logged is the innermost.
+func withoutLogging(chain []logtide.Exception) []logtide.Exception {
+	for _, ex := range chain {
+		if ex.Stacktrace == nil {
+			continue
+		}
+		frames := ex.Stacktrace.Frames
+		for len(frames) > 0 && strings.HasPrefix(frames[len(frames)-1].Function, "log/slog.") {
+			frames = frames[:len(frames)-1]
+		}
+		ex.Stacktrace.Frames = frames
+	}
+	return chain
+}
+
 // addAttr resolves attr into target. Error values are collected into errs
 // (promoted to structured exceptions) instead of being stored as metadata.
 func addAttr(target map[string]any, attr slog.Attr, errs *[]logtide.Exception) {
@@ -181,7 +198,7 @@ func addAttr(target map[string]any, attr slog.Attr, errs *[]logtide.Exception) {
 	}
 
 	if err, ok := value.Any().(error); ok && err != nil {
-		*errs = append(*errs, logtide.ExceptionsFromError(err)...)
+		*errs = append(*errs, withoutLogging(logtide.ExceptionsFromError(err))...)
 		return
 	}
 
